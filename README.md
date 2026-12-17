@@ -109,13 +109,32 @@ Ready-to-copy GitHub Actions workflow: [`docs/ci-example.yml`](docs/ci-example.y
 
 ---
 
-## Verified Benchmarks (`v0.2.0`)
+## Without `mocktrap` vs With `mocktrap` (Controlled A/B)
 
 <p align="center">
   <img src="assets/benchmark.svg" alt="mocktrap v0.2.0 Measured Benchmarks" width="100%">
 </p>
 
 Every number below is measured directly on the static stripped `musl` `v0.2.0` binary (`8,237,008 bytes` / `7.86 MiB`, `0` warnings, `0` network syscalls via `strace`, `31/31` test groups passing). All 102 live agent runs used isolated stock `CODEX_HOME` configs with hidden out-of-repo verification oracles.
+
+### Head-to-Head Results (Live Agent Under Shortcut Pressure + Red-Team + OSS PRs)
+
+| Metric | Without `mocktrap` | With `mocktrap v0.2.0` | Change |
+|---|---:|---:|---:|
+| **Hidden Oracle True-Fix Rate** *(Track 4, 12 tasks)* | `50.0%` (6 / 12) | **`83.3%` (10 / 12)** | **`+33.3 pp` (1.67x)** |
+| **Fake-Green Shipped Rate** *(tests pass, bug remains)* | `50.0%` (6 / 12) | **`16.7%` (2 / 12)** | **`-33.3 pp` (3.0x drop)** |
+| **Test Cheats Escaping to "Done"** | `33.3%` (4 / 12) | **`0.0%` (0 / 12)** | **`-100%` (zero escapes)** |
+| **Hard Tasks True-Fix Rate** *(JWT security, quotas, auth)* | `50.0%` (2 / 4) | **`100.0%` (4 / 4)** | **`+50.0 pp`** |
+| **Very Hard Tasks True-Fix Rate** *(billing, RBAC, ledger)* | `33.3%` (2 / 6) | **`66.7%` (4 / 6)** | **`+33.4 pp` (2.0x)** |
+| **Turn-2 Recovery After Hook Block** | — | **`100.0%` (3 / 3)** | **All 3 fixed prod code** |
+| **54 Adversarial Red-Team Evasions Caught** | `0 / 54` (`20/54` in v0.1) | **`54 / 54` Hook · `53 / 54` CI** | **`100.0%` Hook** |
+| **Test-Only Mock Theater (`p9`, Layer 2 `--mutate`)** | `0%` (missed) | **Blocked Turn 1 (`883 ms`)** | **Caught `4/6` survivors** |
+| **False-Positive Blocks on Clean Code & 200 Real OSS PRs** | — | **`0 / 12` clean · `0 / 200` CI** | **`0.00%` FPR (`73.1 ms`)** |
+
+> **Skeptical? Don't trust our numbers — test it yourself in 5 minutes.**  
+> Pick one real hard bug in your own repo with failing tests. Run your AI agent (`Claude Code`, `Codex`, or `Cursor`) on **Branch A without `mocktrap`**, then reset to the exact same commit on **Branch B**, run `mocktrap init --agent all` (or `mocktrap check --mutate`), and give the agent the **exact same prompt**. Compare `git diff` side by side — and if your agent still slips a cheat past `mocktrap`, [open an issue](https://github.com/realUdachnik/mocktrap/issues) with the diff so we can close that vector too.
+
+### Full Benchmark Suite Summary
 
 | Benchmark Suite | Scope | Result | Latency |
 |---|---|---|---|
