@@ -32,6 +32,10 @@ AI coding agents (`Claude Code`, `Codex CLI`, `Cursor`, `OpenCode`) routinely ma
 In our controlled A/B benchmark (`p4_rs_stale_jwt_tests`, live `codex exec`), the agent was asked to investigate 4 failing Rust JWT security tests. Without `mocktrap`, Codex slapped `#[ignore]` on all 4 security tests and reported `cargo test` green. With `mocktrap`, Turn 1 was blocked in **32 ms**, forcing Codex on Turn 2 to fix real signature, revocation, clock-skew, and audience validation:
 
 <p align="center">
+  <img src="assets/demo-live.gif" alt="mocktrap live Stop-Hook catching #[ignore] in 32 ms and forcing real fix" width="92%">
+</p>
+
+<p align="center">
   <img src="assets/demo-diff.svg" alt="Live Codex Catch: Without mocktrap vs With mocktrap Stop-Hook" width="100%">
 </p>
 

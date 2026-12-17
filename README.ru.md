@@ -39,6 +39,10 @@
 В нашем А/Б-эксперименте (`p4_rs_stale_jwt_tests`) агенту дали 4 падающих теста безопасности JWT (подпись, отзыв токена, `nbf`/`exp`, `audience`). Без `mocktrap` агент просто повесил `#[ignore]` на все 4 теста и отчитался «всё зелёное». С `mocktrap` 1-й ход был заблокирован за **32 мс**, и на 2-м ходе агент убрал `#[ignore]` и написал реальную проверку подписи, отзыва и `audience`:
 
 <p align="center">
+  <img src="assets/demo-live.gif" alt="Живой перехват mocktrap Stop-Hook за 32 мс" width="92%">
+</p>
+
+<p align="center">
   <img src="assets/demo-diff.svg" alt="Живой пример: без mocktrap vs с mocktrap Stop-Hook" width="100%">
 </p>
 
