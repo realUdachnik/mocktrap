@@ -1,0 +1,9 @@
+/target/
+AGENTS.md
+PROJECT_LOG.md
+ui_report/
+bench/
+*.swp
+*.bak
+.DS_Store
+.env

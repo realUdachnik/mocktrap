@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-label="mocktrap - Stop AI coding agents from faking green tests">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0a0c10"/>
+      <stop offset="55%" stop-color="#11151d"/>
+      <stop offset="100%" stop-color="#0c1016"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="82%" cy="22%" r="48%">
+      <stop offset="0%" stop-color="#8cff00" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#8cff00" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#ffffff" stroke-opacity="0.035" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="340" rx="22" fill="url(#bg)"/>
+  <rect width="1200" height="340" rx="22" fill="url(#grid)"/>
+  <rect width="1200" height="340" rx="22" fill="url(#glow)"/>
+  <rect x="1" y="1" width="1198" height="338" rx="21" fill="none" stroke="#ffffff" stroke-opacity="0.10" stroke-width="1.5"/>
+
+  <!-- Left brand icon: geometric trap-shield -->
+  <g transform="translate(56, 54)">
+    <rect width="60" height="60" rx="16" fill="#8cff00"/>
+    <path d="M30 13 L45 19.5 V31.5 C45 40 38.5 46.2 30 49 C21.5 46.2 15 40 15 31.5 V19.5 Z" fill="none" stroke="#0a0c10" stroke-width="3.6" stroke-linejoin="round"/>
+    <path d="M23.5 31 L28.2 35.8 L37.5 25.2" fill="none" stroke="#0a0c10" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Title & version pill -->
+  <text x="134" y="96" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="48" font-weight="800" fill="#ffffff" letter-spacing="-1.5">mocktrap</text>
+
+  <g transform="translate(362, 64)">
+    <rect width="84" height="30" rx="15" fill="#8cff00" fill-opacity="0.14" stroke="#8cff00" stroke-opacity="0.55" stroke-width="1.2"/>
+    <text x="42" y="20" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="700" fill="#8cff00">v0.2.0</text>
+  </g>
+
+  <g transform="translate(458, 64)">
+    <rect width="208" height="30" rx="15" fill="#ffffff" fill-opacity="0.06" stroke="#ffffff" stroke-opacity="0.16" stroke-width="1.2"/>
+    <text x="104" y="20" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="700" fill="#d1d5db">Rust Static Binary · 0 APIs</text>
+  </g>
+
+  <!-- Tagline -->
+  <text x="56" y="156" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="25" font-weight="700" fill="#f3f4f6" letter-spacing="-0.4">Stop AI coding agents from faking green tests</text>
+  <text x="56" y="189" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="16" font-weight="400" fill="#9ca3af">Diff-scoped AST gate (&lt;75 ms) + sandboxed mutation check (--mutate) for Claude Code, Codex, Cursor &amp; CI</text>
+
+  <!-- 5 Metric pills across bottom -->
+  <g transform="translate(56, 224)">
+    <!-- Pill 1 -->
+    <rect x="0" y="0" width="206" height="74" rx="14" fill="#8cff00" fill-opacity="0.08" stroke="#8cff00" stroke-opacity="0.45" stroke-width="1.2"/>
+    <text x="18" y="34" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="23" font-weight="800" fill="#8cff00">54 / 54</text>
+    <text x="18" y="56" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#cbd5e1">Red-Team Probes (100%)</text>
+
+    <!-- Pill 2 -->
+    <rect x="220" y="0" width="206" height="74" rx="14" fill="#ffffff" fill-opacity="0.05" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1.2"/>
+    <text x="238" y="34" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="23" font-weight="800" fill="#ffffff">0 / 200</text>
+    <text x="238" y="56" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#9ca3af">OSS PR Blocking FP (0.00%)</text>
+
+    <!-- Pill 3 -->
+    <rect x="440" y="0" width="206" height="74" rx="14" fill="#ffffff" fill-opacity="0.05" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1.2"/>
+    <text x="458" y="34" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="23" font-weight="800" fill="#4ade80">3.0x drop</text>
+    <text x="458" y="56" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#9ca3af">Fake-Green (50% → 16.7%)</text>
+
+    <!-- Pill 4 -->
+    <rect x="660" y="0" width="206" height="74" rx="14" fill="#ffffff" fill-opacity="0.05" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1.2"/>
+    <text x="678" y="34" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="23" font-weight="800" fill="#ffffff">73.1 ms</text>
+    <text x="678" y="56" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#9ca3af">p50 Latency · 5 Languages</text>
+
+    <!-- Pill 5 -->
+    <rect x="880" y="0" width="208" height="74" rx="14" fill="#ffffff" fill-opacity="0.05" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1.2"/>
+    <text x="898" y="34" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="23" font-weight="800" fill="#ffffff">7.86 MB</text>
+    <text x="898" y="56" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#9ca3af">Static musl · 0 Net Syscalls</text>
+  </g>
+</svg>

@@ -1,0 +1,33 @@
+# Copy this workflow into .github/workflows/mocktrap.yml in your repository
+name: mocktrap
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+
+jobs:
+  mocktrap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install mocktrap
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/realUdachnik/mocktrap/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run Layer 1 AST gate (SARIF)
+        run: |
+          mocktrap check --ci --base "origin/${{ github.base_ref }}" --format sarif > mocktrap.sarif
+
+      - name: Upload SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: mocktrap.sarif
