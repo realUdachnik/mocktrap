@@ -235,7 +235,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "mocktrap-cli"
+name = "mocktrap"
 version = "0.2.0"
 dependencies = [
  "anstyle",

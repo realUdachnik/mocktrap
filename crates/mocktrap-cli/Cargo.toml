@@ -1,18 +1,21 @@
 [package]
-name = "mocktrap-cli"
+name = "mocktrap"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "CLI binary and agent Stop-Hooks for mocktrap"
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+description = "Diff-scoped Rust Tree-sitter AST and sandboxed mutation gate to stop AI agents from faking green tests"
 
 [[bin]]
 name = "mocktrap"
 path = "src/main.rs"
 
 [dependencies]
-mocktrap-core = { path = "../mocktrap-core" }
+mocktrap-core = { version = "0.2.0", path = "../mocktrap-core" }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

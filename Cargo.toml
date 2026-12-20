@@ -8,6 +8,8 @@ edition = "2024"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/realUdachnik/mocktrap"
+keywords = ["testing", "tree-sitter", "ai-agents", "static-analysis", "mutation-testing"]
+categories = ["development-tools::testing", "command-line-utilities"]
 
 [workspace.dependencies]
 # Core AST (Pure C99 grammars, zero C++ / libstdc++, iterative TreeCursor)
