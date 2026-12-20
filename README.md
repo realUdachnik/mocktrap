@@ -43,19 +43,16 @@ In our controlled A/B benchmark (`p4_rs_stale_jwt_tests`, live `codex exec`), th
 
 ## Quick Start (30 Seconds)
 
-### 1. Install prebuilt static Linux binary (zero dependencies)
+### 1. Install prebuilt static Linux binary (zero dependencies) or via Cargo
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/realUdachnik/mocktrap/main/install.sh | sh
 ```
 
-Or build from source on Linux / macOS / Windows (Rust 1.90+):
+Or install from [crates.io](https://crates.io/crates/mocktrap) on Linux / macOS / Windows (Rust 1.90+):
 
 ```bash
-git clone https://github.com/realUdachnik/mocktrap.git
-cd mocktrap
-cargo build --profile dist
-# Binary at: target/dist/mocktrap
+cargo install mocktrap
 ```
 
 ### 2. Run the built-in 3 ms demo

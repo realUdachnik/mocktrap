@@ -50,19 +50,16 @@
 
 ## Быстрый старт за 30 секунд
 
-### 1. Установка готового статического бинарника (Linux x86_64)
+### 1. Установка готового статического бинарника (Linux x86_64) или через Cargo
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/realUdachnik/mocktrap/main/install.sh | sh
 ```
 
-Или сборка из исходников на Linux / macOS / Windows (Rust 1.90+):
+Или установка с [crates.io](https://crates.io/crates/mocktrap) на Linux / macOS / Windows (Rust 1.90+):
 
 ```bash
-git clone https://github.com/realUdachnik/mocktrap.git
-cd mocktrap
-cargo build --profile dist
-# Бинарник: target/dist/mocktrap
+cargo install mocktrap
 ```
 
 ### 2. Встроенное демо за 3 мс

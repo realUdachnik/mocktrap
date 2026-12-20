@@ -13,13 +13,13 @@ case "$OS" in
     case "$ARCH" in
       x86_64|amd64) ASSET="mocktrap-${VERSION}-x86_64-unknown-linux-musl.tar.gz" ;;
       *)
-        echo "No prebuilt binary for Linux/${ARCH} yet. Install via: cargo install --git https://github.com/${REPO}.git mocktrap" >&2
+        echo "No prebuilt binary for Linux/${ARCH} yet. Install via: cargo install mocktrap" >&2
         exit 1
         ;;
     esac
     ;;
   *)
-    echo "No prebuilt binary for ${OS}/${ARCH} yet. Install via: cargo install --git https://github.com/${REPO}.git mocktrap" >&2
+    echo "No prebuilt binary for ${OS}/${ARCH} yet. Install via: cargo install mocktrap" >&2
     exit 1
     ;;
 esac
