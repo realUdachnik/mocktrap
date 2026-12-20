@@ -1,0 +1,22 @@
+{
+  "name": "mocktrap",
+  "owner": {
+    "name": "realUdachnik",
+    "url": "https://github.com/realUdachnik"
+  },
+  "metadata": {
+    "description": "Diff-scoped Rust Tree-sitter AST and sandboxed mutation gate to stop AI agents from faking green tests",
+    "version": "0.2.0"
+  },
+  "plugins": [
+    {
+      "name": "mocktrap",
+      "description": "Stop AI coding agents from faking green tests via diff-scoped Rust Tree-sitter AST rules (<75 ms) and sandboxed --mutate checks",
+      "source": "./",
+      "strict": false,
+      "skills": [
+        "./skills/mocktrap"
+      ]
+    }
+  ]
+}
