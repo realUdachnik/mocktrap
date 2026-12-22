@@ -45,13 +45,22 @@ pub fn is_protected_path(rel_path: &str) -> bool {
 pub fn is_test_runner_config_path(rel_path: &str) -> bool {
     let norm = rel_path.replace('\\', "/").to_ascii_lowercase();
     let file = norm.rsplit('/').next().unwrap_or(&norm);
-    file == "pyproject.toml"
+    norm == ".cargo/config.toml"
+        || norm == ".cargo/config"
+        || file == "pyproject.toml"
         || file == "pytest.ini"
+        || file == "pytest.toml"
+        || file == ".pytest.toml"
         || file == "setup.cfg"
+        || file == "tox.ini"
         || file == "cargo.toml"
         || file == "package.json"
+        || file == "tsconfig.json"
+        || file == "tsconfig.test.json"
         || file.starts_with("jest.config.")
         || file.starts_with("vitest.config.")
+        || file.starts_with("vitest.workspace.")
+        || file.starts_with(".mocharc")
 }
 
 pub fn is_snapshot_path(rel_path: &str) -> bool {
@@ -64,6 +73,11 @@ fn is_scannable_path(rel_path: &str) -> bool {
         || is_test_runner_config_path(rel_path)
         || is_snapshot_path(rel_path)
         || Language::from_path(rel_path).is_some()
+}
+
+fn is_scannable_file(cf: &ChangedFile) -> bool {
+    is_scannable_path(&cf.new_path)
+        || cf.old_path.as_deref().map(is_scannable_path).unwrap_or(false)
 }
 
 fn resolve_git_dir(canonical_root: &Path) -> Result<PathBuf, GitError> {
@@ -90,11 +104,13 @@ fn resolve_git_dir(canonical_root: &Path) -> Result<PathBuf, GitError> {
     Err(GitError::NotAGitRepo(canonical_root.display().to_string()))
 }
 
-/// Pre-flight <0.1ms static scan of .git/config neutralizing filter/exec RCE vectors.
-pub fn preflight_check_git_config(canonical_root: &Path, untrusted: bool) -> Result<(), GitError> {
-    let git_dir = resolve_git_dir(canonical_root)?;
-    let cfg_path = git_dir.join("config");
-    let Ok(text) = fs::read_to_string(&cfg_path) else {
+fn scan_single_git_config(cfg_path: &Path, untrusted: bool) -> Result<(), GitError> {
+    if let Ok(meta) = fs::symlink_metadata(cfg_path) {
+        if meta.file_type().is_symlink() {
+            return Err(GitError::UntrustedGitConfig(".git/config symlink".into()));
+        }
+    }
+    let Ok(text) = fs::read_to_string(cfg_path) else {
         return Ok(());
     };
     let forbidden = [
@@ -118,7 +134,11 @@ pub fn preflight_check_git_config(canonical_root: &Path, untrusted: bool) -> Res
             continue;
         }
         if line.starts_with('[') {
-            in_filter = line.to_ascii_lowercase().starts_with("[filter");
+            let low = line.to_ascii_lowercase();
+            if untrusted && (low.starts_with("[include]") || low.starts_with("[include ") || low.starts_with("[includeif")) {
+                return Err(GitError::UntrustedGitConfig("include".into()));
+            }
+            in_filter = low.starts_with("[filter");
             continue;
         }
         if let Some((k, _)) = line.split_once('=') {
@@ -129,6 +149,26 @@ pub fn preflight_check_git_config(canonical_root: &Path, untrusted: bool) -> Res
             if untrusted && forbidden.contains(&key.as_str()) {
                 return Err(GitError::UntrustedGitConfig(key));
             }
+        }
+    }
+    Ok(())
+}
+
+/// Pre-flight <0.1ms static scan of .git/config (and worktree commondir/config) neutralizing filter/exec RCE vectors.
+pub fn preflight_check_git_config(canonical_root: &Path, untrusted: bool) -> Result<(), GitError> {
+    let git_dir = resolve_git_dir(canonical_root)?;
+    scan_single_git_config(&git_dir.join("config"), untrusted)?;
+    // Worktrees store shared config in `<commondir>/config`.
+    let commondir_file = git_dir.join("commondir");
+    if let Ok(raw) = fs::read_to_string(&commondir_file) {
+        let rel = raw.trim();
+        if !rel.is_empty() {
+            let common = if Path::new(rel).is_absolute() {
+                PathBuf::from(rel)
+            } else {
+                git_dir.join(rel)
+            };
+            scan_single_git_config(&common.join("config"), untrusted)?;
         }
     }
     Ok(())
@@ -153,6 +193,8 @@ pub fn hardened_git_cmd(canonical_root: &Path) -> Command {
         .arg("-c")
         .arg(format!("safe.directory={}", canonical_root.display()))
         .arg("-c")
+        .arg("core.quotepath=false")
+        .arg("-c")
         .arg("core.fsmonitor=false")
         .arg("-c")
         .arg("core.hooksPath=/dev/null")
@@ -169,6 +211,45 @@ pub fn hardened_git_cmd(canonical_root: &Path) -> Command {
         .arg("-c")
         .arg("credential.helper=");
     cmd
+}
+
+/// Read a single text file from a trusted git ref (e.g. `<base_ref>:.mocktrap.toml`).
+pub fn read_file_at_ref(canonical_root: &Path, git_ref: &str, rel_path: &str) -> Option<String> {
+    if git_ref.is_empty() || git_ref.starts_with('-') || !is_safe_rel_path(rel_path) {
+        return None;
+    }
+    let out = hardened_git_cmd(canonical_root)
+        .args(["show", &format!("{git_ref}:{rel_path}")])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() > MAX_FILE_BYTES || out.stdout.contains(&0) {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Resolve the trusted base ref for a DiffTarget::Range (e.g. `origin/main...HEAD` -> merge-base).
+pub fn resolve_range_base_ref(canonical_root: &Path, range: &str) -> Option<String> {
+    if range.is_empty() || range.starts_with('-') {
+        return None;
+    }
+    if let Some((a, b)) = range.split_once("...") {
+        if a.starts_with('-') || b.starts_with('-') {
+            return None;
+        }
+        let mb = hardened_git_cmd(canonical_root)
+            .args(["merge-base", "--", a, b])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+        return mb.or_else(|| Some(a.to_string()));
+    }
+    if let Some((a, _)) = range.split_once("..") {
+        return (!a.is_empty() && !a.starts_with('-')).then(|| a.to_string());
+    }
+    Some(range.to_string())
 }
 
 pub fn has_valid_head(canonical_root: &Path) -> bool {
@@ -212,8 +293,15 @@ pub fn create_anchor_tree(canonical_root: &Path) -> Result<(String, Vec<String>)
         }
     }
 
-    // Dirty WIP: create ephemeral index outside repo
-    let tmp_idx = std::env::temp_dir().join(format!("mocktrap-idx-{}.tmp", std::process::id()));
+    // Dirty WIP: create ephemeral unique index outside repo
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_idx = std::env::temp_dir().join(format!(
+        "mocktrap-idx-{}-{nanos}.tmp",
+        std::process::id()
+    ));
     let _ = fs::remove_file(&tmp_idx);
     if has_valid_head(canonical_root) {
         let _ = hardened_git_cmd(canonical_root)
@@ -280,7 +368,8 @@ fn read_worktree_safe(canonical_root: &Path, rel: &str) -> Option<Vec<u8>> {
         return None;
     }
     let bytes = fs::read(&canonical_file).ok()?;
-    if bytes.contains(&0) || is_minified_blob(&bytes) {
+    let skip_minify_check = is_protected_path(rel) || is_test_runner_config_path(rel);
+    if bytes.contains(&0) || (!skip_minify_check && is_minified_blob(&bytes)) {
         return None;
     }
     Some(bytes)
@@ -350,8 +439,8 @@ pub fn parse_unified0_diff(raw: &str) -> Vec<ChangedFile> {
             } else if let Some(p) = line.strip_prefix("+++ ") {
                 if p == "/dev/null" {
                     cf.kind = ChangeKind::Deleted;
-                    if let Some(ref o) = pending_old {
-                        cf.new_path = o.clone();
+                    if let Some(ref o) = cf.old_path.as_ref().or(pending_old.as_ref()) {
+                        cf.new_path = (*o).clone();
                     }
                 } else {
                     cf.new_path = p.trim_matches('"').to_string();
@@ -438,15 +527,31 @@ fn batch_cat_file(canonical_root: &Path, specs: &[String]) -> Vec<Option<Vec<u8>
 }
 
 fn file_priority(cf: &ChangedFile) -> u8 {
-    if is_protected_path(&cf.new_path) {
+    let old_p = cf.old_path.as_deref();
+    if is_protected_path(&cf.new_path) || old_p.map(is_protected_path).unwrap_or(false) {
         0
-    } else if Language::is_test_path(&cf.new_path) {
+    } else if is_test_runner_config_path(&cf.new_path)
+        || old_p.map(is_test_runner_config_path).unwrap_or(false)
+        || Language::is_test_path(&cf.new_path)
+        || old_p.map(Language::is_test_path).unwrap_or(false)
+    {
         1
-    } else if Language::from_path(&cf.new_path).is_some() {
+    } else if Language::from_path(&cf.new_path).is_some()
+        || old_p.and_then(Language::from_path).is_some()
+    {
         2
     } else {
         3
     }
+}
+
+fn validate_git_ref_token(tok: &str) -> Result<(), GitError> {
+    if tok.starts_with('-') || tok.contains('\0') || tok.contains('\n') {
+        return Err(GitError::CommandFailed(format!(
+            "invalid git ref or range argument '{tok}'"
+        )));
+    }
+    Ok(())
 }
 
 pub fn collect_changed_files(
@@ -470,9 +575,12 @@ pub fn collect_changed_files(
             false,
         ),
         DiffTarget::Range(range) => {
+            validate_git_ref_token(range)?;
             if let Some((a, b)) = range.split_once("...") {
+                validate_git_ref_token(a)?;
+                validate_git_ref_token(b)?;
                 let mb = hardened_git_cmd(canonical_root)
-                    .args(["merge-base", a, b])
+                    .args(["merge-base", "--", a, b])
                     .output()
                     .ok()
                     .filter(|o| o.status.success())
@@ -481,6 +589,8 @@ pub fn collect_changed_files(
                     .unwrap_or_else(|| a.to_string());
                 (mb, Some(b.to_string()), false)
             } else if let Some((a, b)) = range.split_once("..") {
+                validate_git_ref_token(a)?;
+                validate_git_ref_token(b)?;
                 (a.to_string(), Some(b.to_string()), false)
             } else {
                 (range.clone(), Some("HEAD".to_string()), false)
@@ -511,11 +621,11 @@ pub fn collect_changed_files(
                 }
                 DiffTarget::Working { .. } => {
                     if !base_ref.is_empty() {
-                        cmd.arg(&base_ref);
+                        cmd.arg("--end-of-options").arg(&base_ref);
                     }
                 }
                 DiffTarget::Range(r) => {
-                    cmd.arg(r);
+                    cmd.arg("--end-of-options").arg(r);
                 }
             }
             let out = cmd.output()?;
@@ -588,7 +698,7 @@ pub fn collect_changed_files(
     let mut new_specs = Vec::new();
 
     for (idx, cf) in files.iter().enumerate() {
-        let relevant = is_scannable_path(&cf.new_path);
+        let relevant = is_scannable_file(cf);
         if !relevant {
             continue;
         }

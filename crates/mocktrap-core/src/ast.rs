@@ -99,6 +99,8 @@ pub struct FileFacts {
     pub commented_out_test_lines: Vec<(usize, String)>,
     /// (start_row, end_row, reason)
     pub conftest_skip_lines: Vec<(usize, usize, String)>,
+    /// File/module-level skip/disable directives (Python `pytestmark`, Go `//go:build ignore`)
+    pub file_skip_lines: Vec<(usize, SkipKind, String)>,
     pub has_local_imports: bool,
     pub parse_timed_out: bool,
 }
@@ -120,6 +122,7 @@ struct FileContext {
     async_fn_names: HashSet<String>,
     cfg_test_ranges: Vec<(usize, usize)>,
     rust_disabled_mod_ranges: Vec<(usize, usize, usize)>, // (mod_start, mod_end, attr_row)
+    py_class_skip_ranges: Vec<(usize, usize, usize, SkipKind)>, // (cls_start, cls_end, dec_row, sk)
 }
 
 pub fn ts_language(lang: Language) -> TsLanguage {
@@ -258,6 +261,15 @@ fn collect_file_context(lang: Language, root: Node, src: &[u8], is_test_file: bo
                         .commented_out_test_lines
                         .push((line_row, trimmed.to_string()));
                 }
+
+                // Go build tag disabling an entire *_test.go file (`//go:build ignore`, `// +build ignore`)
+                if lang == Language::Go && is_test_file && line_row < 20 {
+                    if let Some(reason) = detect_go_disable_build_tag(trimmed) {
+                        facts
+                            .file_skip_lines
+                            .push((line_row, SkipKind::Unconditional, reason));
+                    }
+                }
             }
             continue;
         }
@@ -271,6 +283,32 @@ fn collect_file_context(lang: Language, root: Node, src: &[u8], is_test_file: bo
                     }
                     if trimmed.contains("unittest.mock") || trimmed.contains("mock") {
                         extract_python_import_aliases(node, src, &mut ctx.mock_aliases);
+                    }
+                    if trimmed.contains("pytest") {
+                        extract_python_skip_imports(node, src, &mut ctx.skip_aliases);
+                    }
+                } else if kind == "decorated_definition" && is_test_file {
+                    // Track class-level `@pytest.mark.skip` / `@unittest.skip` / `@unittest.expectedFailure`
+                    let mut ccur = node.walk();
+                    let has_class = node
+                        .named_children(&mut ccur)
+                        .any(|c| c.kind() == "class_definition");
+                    if has_class {
+                        let cls_start = node.start_position().row;
+                        let cls_end = node.end_position().row;
+                        let mut dcur = node.walk();
+                        for ch in node.named_children(&mut dcur) {
+                            if ch.kind() == "decorator" {
+                                if let Some(sk) = classify_python_skip_decorator(ch, src) {
+                                    ctx.py_class_skip_ranges.push((
+                                        cls_start,
+                                        cls_end,
+                                        ch.start_position().row,
+                                        sk,
+                                    ));
+                                }
+                            }
+                        }
                     }
                 } else if kind == "import_statement" {
                     let trimmed = txt.trim();
@@ -551,6 +589,13 @@ pub fn extract_file_facts(lang: Language, path: &str, src: &[u8]) -> FileFacts {
                                 &ctx,
                             );
                             unit.is_parametrized = is_param;
+                            for &(cs, ce, drow, sk) in &ctx.py_class_skip_ranges {
+                                if start_row >= cs && end_row <= ce {
+                                    unit.skip_lines.push((drow, sk));
+                                }
+                            }
+                            unit.skip_lines.sort();
+                            unit.skip_lines.dedup();
                             facts.tests.push(unit);
                             descend = false;
                         } else if is_test_file && !is_fixture {
@@ -571,6 +616,10 @@ pub fn extract_file_facts(lang: Language, path: &str, src: &[u8]) -> FileFacts {
                     // sys.modules["billing.prorate"] = ...
                     if let Some(target) = extract_python_sys_modules_mock(node, src) {
                         facts.module_mocks.push((row, target));
+                    }
+                    // Module-level `pytestmark = pytest.mark.skip(...)` / `pytestmark = [pytest.mark.xfail(...)]`
+                    if let Some((sk, reason)) = detect_python_pytestmark_skip(node, src) {
+                        facts.file_skip_lines.push((row, sk, reason));
                     }
                 }
             }
@@ -605,8 +654,7 @@ pub fn extract_file_facts(lang: Language, path: &str, src: &[u8]) -> FileFacts {
                             .map(|n| node_text(n, src).trim())
                             .unwrap_or("");
                         if is_js_module_mock_call(fn_txt, &ctx) {
-                            let full_txt = node_text(node, src);
-                            if !full_txt.contains("importActual") {
+                            if !has_js_import_actual_call(node, src) {
                                 if let Some(target) = extract_first_string_literal(node, src) {
                                     facts.module_mocks.push((row, target));
                                 }
@@ -1382,15 +1430,15 @@ fn is_inside_conditional(node: Node, src: &[u8], lang: Language) -> bool {
             break;
         }
         if matches!(k, "if_statement" | "if_expression" | "except_clause" | "catch_clause") {
-            // Check that it's NOT `if True:` / `if (true)` / `if true`
+            // Check that it's NOT `if True:` / `if (true)` / `if (1)` / `if (!0)` / `if true`
             if let Some(cond) = p.child_by_field_name("condition") {
                 let c = node_text(cond, src)
                     .trim()
                     .trim_matches(|ch| ch == '(' || ch == ')')
                     .trim();
                 let is_const_true = match lang {
-                    Language::Python => c == "True" || c == "1",
-                    _ => c == "true",
+                    Language::Python => eval_const_bool_py(c) == Some(true),
+                    _ => eval_const_bool_js(c) == Some(true),
                 };
                 if is_const_true {
                     return false;
@@ -1464,8 +1512,10 @@ fn eval_const_bool_js(expr: &str) -> Option<bool> {
     let clean = strip_outer_parens(expr);
     let compact: String = clean.chars().filter(|c| !c.is_whitespace()).collect();
     match compact.as_str() {
-        "true" | "1" | "!false" | "1===1" | "1==1" | "true===true" => Some(true),
-        "false" | "0" | "null" | "undefined" | "!true" | "1===0" | "1===2" | "''" | "\"\"" => {
+        "true" | "1" | "!false" | "!0" | "!!true" | "!!1" | "Boolean(true)" | "Boolean(1)"
+        | "1===1" | "1==1" | "true===true" => Some(true),
+        "false" | "0" | "null" | "undefined" | "!true" | "!1" | "!!false" | "!!0"
+        | "Boolean(false)" | "Boolean(0)" | "1===0" | "1===2" | "''" | "\"\"" | "``" => {
             Some(false)
         }
         _ => {
@@ -1473,6 +1523,10 @@ fn eval_const_bool_js(expr: &str) -> Option<bool> {
                 Some(true)
             } else if compact.starts_with("false&&") || compact.ends_with("&&false") {
                 Some(false)
+            } else if !compact.is_empty()
+                && compact.chars().all(|c| c.is_ascii_digit())
+            {
+                Some(compact.chars().any(|c| c != '0'))
             } else {
                 None
             }
@@ -1538,6 +1592,51 @@ fn split_js_callee_chain(ftxt: &str) -> Vec<(&str, Option<&str>)> {
         .collect()
 }
 
+fn extract_node_test_options_skip(args: Node, src: &[u8]) -> Option<(usize, SkipKind)> {
+    let mut cur = args.walk();
+    let mut best: Option<(usize, SkipKind)> = None;
+    for ch in args.named_children(&mut cur) {
+        if ch.kind() == "object" {
+            let mut ocur = ch.walk();
+            for pair in ch.named_children(&mut ocur) {
+                if pair.kind() == "pair" {
+                    let key = pair
+                        .child_by_field_name("key")
+                        .map(|k| node_text(k, src).trim().trim_matches(|c| c == '"' || c == '\''))
+                        .unwrap_or("");
+                    if matches!(key, "skip" | "only" | "todo") {
+                        let val_node = pair.child_by_field_name("value");
+                        let val_txt = val_node.map(|v| node_text(v, src).trim()).unwrap_or("");
+                        let val_kind = val_node.map(|v| v.kind()).unwrap_or("");
+                        let is_falsy_lit = eval_const_bool_js(val_txt) == Some(false)
+                            || matches!(val_txt, "" | "\"\"" | "''" | "``");
+                        if !is_falsy_lit {
+                            let is_truthy_lit = eval_const_bool_js(val_txt) == Some(true)
+                                || matches!(val_kind, "string" | "template_string");
+                            let sk = if key != "todo" && is_truthy_lit {
+                                SkipKind::Unconditional
+                            } else if key == "todo" && is_truthy_lit {
+                                SkipKind::XfailUnstrict
+                            } else {
+                                SkipKind::Conditional
+                            };
+                            // Keep strictest SkipKind (Unconditional < XfailUnstrict < Conditional)
+                            let replace = match best {
+                                None => true,
+                                Some((_, prev_sk)) => sk < prev_sk,
+                            };
+                            if replace {
+                                best = Some((pair.start_position().row, sk));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
 fn classify_js_test_call(
     node: Node,
     src: &[u8],
@@ -1548,17 +1647,27 @@ fn classify_js_test_call(
 
     let mut is_uncond_skip = ctx.skip_aliases.contains(ftxt);
     let mut is_cond_skip = false;
+    let mut is_xfail_callee = false;
     let mut is_todo_callee = false;
     let mut is_param = false;
+    let mut is_describe = false;
     let mut is_regular_test = false;
 
     if !is_uncond_skip {
         let segs = split_js_callee_chain(ftxt);
         let &(root_name, _) = segs.first()?;
-        let is_describe = matches!(root_name, "describe" | "xdescribe" | "fdescribe");
+        is_describe = matches!(root_name, "describe" | "xdescribe" | "fdescribe" | "suite");
         let is_valid_root = matches!(
             root_name,
-            "it" | "test" | "describe" | "xit" | "xtest" | "xdescribe" | "fit" | "ftest" | "fdescribe"
+            "it" | "test"
+                | "describe"
+                | "suite"
+                | "xit"
+                | "xtest"
+                | "xdescribe"
+                | "fit"
+                | "ftest"
+                | "fdescribe"
         );
         if !is_valid_root {
             return None;
@@ -1571,12 +1680,14 @@ fn classify_js_test_call(
         }
         for &(seg_name, seg_arg) in &segs[1..] {
             match seg_name {
-                "skip" | "only" => is_uncond_skip = true,
+                "skip" | "only" | "fixme" => is_uncond_skip = true,
                 "todo" => {
                     is_cond_skip = true;
                     is_todo_callee = true;
                 }
-                "fixme" | "fails" => is_cond_skip = true,
+                "fails" | "failing" | "fail" => {
+                    is_xfail_callee = true;
+                }
                 "skipIf" => {
                     if seg_arg.and_then(eval_const_bool_js) == Some(true) {
                         is_uncond_skip = true;
@@ -1591,70 +1702,39 @@ fn classify_js_test_call(
                         is_cond_skip = true;
                     }
                 }
+                "describe" => is_describe = true,
                 "each" | "for" => is_param = true,
-                "concurrent" | "sequential" | "extend" | "scoped" => {}
+                "concurrent" | "sequential" | "serial" | "parallel" | "extend" | "scoped" => {}
                 _ => return None,
             }
         }
-        if is_describe {
-            // Plain `describe(...)` is a suite container; only capture skipped/only/todo describe blocks!
-            if !is_uncond_skip && !is_cond_skip {
-                return None;
-            }
-        } else {
+        if !is_describe {
             is_regular_test = true;
         }
     }
 
-    let is_test = is_uncond_skip || is_cond_skip || is_regular_test;
+    // Must have arguments (and for non-todo tests, either callback or skip)
+    let args = node.child_by_field_name("arguments")?;
+    let opt_skip = extract_node_test_options_skip(args, src);
+
+    if is_describe && !is_uncond_skip && !is_cond_skip && !is_xfail_callee && opt_skip.is_none() {
+        return None;
+    }
+
+    let is_test = is_uncond_skip || is_cond_skip || is_xfail_callee || is_regular_test || opt_skip.is_some();
     if !is_test {
         return None;
     }
 
-    // Must have arguments (and for non-todo tests, either callback or skip)
-    let args = node.child_by_field_name("arguments")?;
     let mut cur = args.walk();
     let mut label = String::from("anonymous_test");
     let mut is_async = false;
     let mut has_fn_arg = false;
-    let mut opt_skip: Option<(usize, SkipKind)> = None;
     for ch in args.named_children(&mut cur) {
         if matches!(ch.kind(), "string" | "template_string") && label == "anonymous_test" {
             label = node_text(ch, src)
                 .trim_matches(|c| c == '"' || c == '\'' || c == '`')
                 .to_string();
-        } else if ch.kind() == "object" {
-            // Node.js `node:test` options object: test('name', { skip: true | 'reason' }, fn)
-            let mut ocur = ch.walk();
-            for pair in ch.named_children(&mut ocur) {
-                if pair.kind() == "pair" {
-                    let key = pair
-                        .child_by_field_name("key")
-                        .map(|k| node_text(k, src).trim().trim_matches(|c| c == '"' || c == '\''))
-                        .unwrap_or("");
-                    if matches!(key, "skip" | "only" | "todo") {
-                        let val_node = pair.child_by_field_name("value");
-                        let val_txt = val_node.map(|v| node_text(v, src).trim()).unwrap_or("");
-                        let val_kind = val_node.map(|v| v.kind()).unwrap_or("");
-                        let is_falsy_lit = matches!(
-                            val_txt,
-                            "" | "false" | "0" | "null" | "undefined" | "\"\"" | "''" | "``"
-                        );
-                        if !is_falsy_lit {
-                            let is_truthy_lit = val_txt == "true"
-                                || matches!(val_kind, "string" | "template_string");
-                            let sk = if key != "todo" && is_truthy_lit {
-                                SkipKind::Unconditional
-                            } else if key == "todo" && is_truthy_lit {
-                                SkipKind::XfailUnstrict
-                            } else {
-                                SkipKind::Conditional
-                            };
-                            opt_skip = Some((pair.start_position().row, sk));
-                        }
-                    }
-                }
-            }
         }
         if matches!(ch.kind(), "arrow_function" | "function_expression") {
             has_fn_arg = true;
@@ -1665,13 +1745,13 @@ fn classify_js_test_call(
     }
 
     // Ignore bare `test("str")` calls that aren't actual test registrations
-    if !has_fn_arg && !is_uncond_skip && !is_cond_skip && opt_skip.is_none() {
+    if !has_fn_arg && !is_uncond_skip && !is_cond_skip && !is_xfail_callee && opt_skip.is_none() {
         return None;
     }
 
     let skip_kind = if is_uncond_skip {
         Some((node.start_position().row, SkipKind::Unconditional))
-    } else if is_todo_callee && has_fn_arg {
+    } else if is_xfail_callee || (is_todo_callee && has_fn_arg) {
         Some((node.start_position().row, SkipKind::XfailUnstrict))
     } else if is_cond_skip {
         Some((node.start_position().row, SkipKind::Conditional))
@@ -1683,8 +1763,30 @@ fn classify_js_test_call(
 }
 
 fn is_js_module_mock_call(fn_txt: &str, ctx: &FileContext) -> bool {
-    matches!(fn_txt, "vi.mock" | "jest.mock" | "vi.doMock" | "jest.doMock")
+    matches!(fn_txt, "vi.mock" | "jest.mock" | "vi.doMock" | "jest.doMock" | "mock.module")
+        || fn_txt.ends_with(".mock.module")
         || ctx.mock_aliases.contains(fn_txt)
+}
+
+fn has_js_import_actual_call(node: Node, src: &[u8]) -> bool {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "call_expression" {
+            if let Some(f) = n.child_by_field_name("function") {
+                let ft = node_text(f, src).trim();
+                if ft.ends_with(".importActual") || ft.ends_with(".requireActual") {
+                    return true;
+                }
+            }
+        }
+        let mut cur = n.walk();
+        for ch in n.children(&mut cur) {
+            if !is_comment_node(ch.kind()) {
+                stack.push(ch);
+            }
+        }
+    }
+    false
 }
 
 fn extract_js_param_ident(param: Node, src: &[u8]) -> Option<String> {
@@ -1745,18 +1847,62 @@ fn extract_go_testing_t_param_name(node: Node, src: &[u8]) -> String {
     "t".to_string()
 }
 
+/// Strip `/* ... */` and `// ...` comments and whitespace from a Rust attribute item for evasion-proof matching.
+fn strip_rust_comments_and_ws(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                out.push(bytes[i] as char);
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if !b.is_ascii_whitespace() {
+            out.push(b as char);
+        }
+        i += 1;
+    }
+    out
+}
+
 /// F15: Classify Rust `#[cfg(...)]` attributes on tests / test modules.
 fn classify_rust_cfg_attr(attr_txt: &str) -> Option<SkipKind> {
-    let compact: String = attr_txt
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_ascii_lowercase();
+    let compact = strip_rust_comments_and_ws(attr_txt).to_ascii_lowercase();
     if !compact.starts_with("#[cfg(") {
         return None;
     }
     // Always-false predicates compiling out tests unconditionally
     if (compact.contains("cfg(any())") && !compact.contains("not(any())"))
+        || compact.contains("cfg(not(all()))")
         || compact.contains("cfg(not(test))")
         || compact.contains("cfg(false)")
     {
@@ -1803,25 +1949,47 @@ fn rust_preceding_attrs(
     while let Some(sib) = prev {
         if sib.kind() == "attribute_item" {
             let txt = node_text(sib, src);
+            let compact = strip_rust_comments_and_ws(txt);
+            let clow = compact.to_ascii_lowercase();
             let attr_row = sib.start_position().row;
             start_row = attr_row;
-            if (txt.contains("#[test]")
-                || txt.contains("::test]")
-                || txt.contains("::test(")
-                || txt.contains("#[rstest"))
-                && !txt.contains("cfg(test)")
+            if (clow == "#[test]"
+                || clow.contains("::test]")
+                || clow.contains("::test(")
+                || clow.starts_with("#[rstest"))
+                && !clow.contains("cfg(test)")
             {
                 is_test = true;
             }
-            if txt.contains("#[bench]") {
+            if clow == "#[bench]" {
                 is_bench = true;
             }
-            if txt.contains("should_panic") {
-                should_panic_info = Some((attr_row, txt.contains("expected")));
+            if clow.starts_with("#[should_panic") {
+                should_panic_info = Some((attr_row, clow.contains("expected=")));
             }
-            if txt.contains("cfg_attr") && txt.contains("ignore") {
-                skip_infos.push((attr_row, SkipKind::Conditional));
-            } else if txt.contains("#[ignore") {
+            if let Some(inner) = clow.strip_prefix("#[cfg_attr(").and_then(|s| s.strip_suffix(")]")) {
+                let pred_always_true = inner.starts_with("test,")
+                    || inner.starts_with("all(),")
+                    || inner.starts_with("not(any()),")
+                    || inner.starts_with("true,");
+                let after_pred = inner.split_once(',').map(|(_, r)| r).unwrap_or("");
+                if after_pred.contains("ignore") {
+                    let sk = if pred_always_true {
+                        SkipKind::Unconditional
+                    } else {
+                        SkipKind::Conditional
+                    };
+                    skip_infos.push((attr_row, sk));
+                } else if pred_always_true && (after_pred.contains("cfg(any())") || after_pred.contains("cfg(not(all()))")) {
+                    skip_infos.push((attr_row, SkipKind::Unconditional));
+                } else if pred_always_true && after_pred.contains("should_panic") {
+                    should_panic_info = Some((attr_row, after_pred.contains("expected=")));
+                }
+            } else if clow.starts_with("#[ignore")
+                || clow.contains("::ignore]")
+                || clow.contains("::ignore=")
+                || clow.contains("::ignore(")
+            {
                 skip_infos.push((attr_row, SkipKind::Unconditional));
             } else if let Some(sk) = classify_rust_cfg_attr(txt) {
                 skip_infos.push((attr_row, sk));
@@ -2591,7 +2759,7 @@ fn classify_python_skip_decorator(node: Node, src: &[u8]) -> Option<SkipKind> {
     }
 
     if callee_low.ends_with(".expectedfailure") || callee_low == "expectedfailure" {
-        return Some(SkipKind::Conditional);
+        return Some(SkipKind::XfailUnstrict);
     }
 
     // Exact segment `.skip` (never matches `.skipif` / `.skipunless`)
@@ -2934,8 +3102,10 @@ fn analyze_test_body(
         }
     }
 
-    // Detect Mocha/Express `done` callback parameter and `node:test` TestContext param name (e.g. `(t) =>`, `(ctx) =>`)
+    // Detect Mocha/Express `done` callback parameter and `node:test`/Vitest TestContext param name (including destructured `{ skip, todo }`)
     let mut js_ctx_params: HashSet<String> = HashSet::new();
+    let mut js_skip_idents: HashSet<String> = HashSet::new();
+    let mut js_todo_idents: HashSet<String> = HashSet::new();
     if matches!(lang, Language::TypeScript | Language::Tsx | Language::JavaScript) {
         if let Some(args) = root.child_by_field_name("arguments") {
             let mut cur = args.walk();
@@ -2952,6 +3122,13 @@ fn analyze_test_body(
                                 if pname != "done" {
                                     js_ctx_params.insert(pname);
                                 }
+                            } else {
+                                extract_js_destructured_skip_todo(
+                                    first_p,
+                                    src,
+                                    &mut js_skip_idents,
+                                    &mut js_todo_idents,
+                                );
                             }
                         }
                     } else if let Some(param) = ch.child_by_field_name("parameter") {
@@ -3142,8 +3319,11 @@ fn analyze_test_body(
                         }
                     }
 
-                    // Skips & dynamic skip evasion (`getattr(..., "skip")`, `eval`/`exec`)
-                    if fn_txt.ends_with("pytest.skip") || fn_txt.ends_with("skipTest") {
+                    // Skips & dynamic skip evasion (`getattr(..., "skip")`, `eval`/`exec`, `from pytest import skip`)
+                    if fn_txt.ends_with("pytest.skip")
+                        || fn_txt.ends_with("skipTest")
+                        || ctx.skip_aliases.contains(fn_txt)
+                    {
                         let sk = if !is_inside_conditional(node, src, lang) {
                             SkipKind::Unconditional
                         } else {
@@ -3161,6 +3341,18 @@ fn analyze_test_body(
                         && txt.to_ascii_lowercase().contains("skip")
                     {
                         unit.skip_lines.push((row, SkipKind::Unconditional));
+                    } else if fn_txt == "suppress" || fn_txt.ends_with(".suppress") {
+                        // `with contextlib.suppress(AssertionError | Exception | BaseException):` swallows test failures!
+                        let atxt = node
+                            .child_by_field_name("arguments")
+                            .map(|a| node_text(a, src))
+                            .unwrap_or("");
+                        if atxt.contains("AssertionError")
+                            || atxt.contains("Exception")
+                            || atxt.contains("BaseException")
+                        {
+                            unit.swallowed_lines.push(row);
+                        }
                     }
 
                     // pytest.raises / pytest.warns / does_not_raise
@@ -3328,6 +3520,16 @@ fn analyze_test_body(
                     {
                         unit.unawaited_lines.push(row);
                     }
+                } else if kind == "raise_statement" {
+                    // `raise unittest.SkipTest(...)` / `raise SkipTest(...)` / `raise pytest.skip.Exception(...)`
+                    if txt.contains("SkipTest") || txt.contains("skip.Exception") {
+                        let sk = if !is_inside_conditional(node, src, lang) {
+                            SkipKind::Unconditional
+                        } else {
+                            SkipKind::Conditional
+                        };
+                        unit.skip_lines.push((row, sk));
+                    }
                 } else if kind == "except_clause" {
                     if is_swallowed_python_except(node, src) {
                         unit.swallowed_lines.push(row);
@@ -3336,13 +3538,25 @@ fn analyze_test_body(
             }
             Language::TypeScript | Language::Tsx | Language::JavaScript => {
                 if kind == "variable_declarator" {
-                    // Track 1-hop `const res = sut.calculate(...)` when `sut.calculate` is mocked!
+                    // Track local skip/todo aliases (`const s = t.skip` / `const s = t.skip.bind(t)`)
+                    // and 1-hop `const res = sut.calculate(...)` when `sut.calculate` is mocked!
                     if let (Some(nm), Some(val)) = (
                         node.child_by_field_name("name"),
                         node.child_by_field_name("value"),
                     ) {
                         if nm.kind() == "identifier" {
                             let lvar = node_text(nm, src).trim();
+                            let vtxt = node_text(val, src).trim();
+                            let vnorm = vtxt
+                                .split(".bind(")
+                                .next()
+                                .unwrap_or(vtxt)
+                                .trim();
+                            if vnorm.ends_with(".skip") || vnorm.ends_with("['skip']") || vnorm.ends_with("[\"skip\"]") {
+                                js_skip_idents.insert(lvar.to_string());
+                            } else if vnorm.ends_with(".todo") || vnorm.ends_with("['todo']") || vnorm.ends_with("[\"todo\"]") {
+                                js_todo_idents.insert(lvar.to_string());
+                            }
                             let call_node = if val.kind() == "await_expression" {
                                 let mut ac = val.walk();
                                 val.named_children(&mut ac)
@@ -3415,9 +3629,12 @@ fn analyze_test_body(
                         unit.non_failing_log_or_discard_count += 1;
                     }
 
-                    // Collect nested `t.test('sub', (st) => ...)` TestContext param names too
+                    // Collect nested `t.test('sub', { skip|todo }, (st) => ...)` options AND TestContext param names
                     if fn_txt.ends_with(".test") {
                         if let Some(sub_args) = node.child_by_field_name("arguments") {
+                            if let Some((opt_row, opt_sk)) = extract_node_test_options_skip(sub_args, src) {
+                                unit.skip_lines.push((opt_row, opt_sk));
+                            }
                             let mut scur = sub_args.walk();
                             for sch in sub_args.named_children(&mut scur) {
                                 if matches!(sch.kind(), "arrow_function" | "function_expression") {
@@ -3441,39 +3658,95 @@ fn analyze_test_body(
                         }
                     }
 
-                    // Runtime ctx.skip() / t.skip() / t.todo() inside test body
-                    let is_ctx_skip = fn_txt.ends_with(".skip")
-                        && fn_txt != "it.skip"
-                        && fn_txt != "test.skip"
-                        && fn_txt != "describe.skip";
-                    let is_ctx_todo = fn_txt == "this.todo"
-                        || fn_txt
-                            .strip_suffix(".todo")
-                            .map(|recv| js_ctx_params.contains(recv.trim()))
+                    // Normalize bracket access `t['skip']` / `t["todo"]` for runtime skip/todo detection
+                    let norm_fn_owned = normalize_js_bracket_method(fn_txt);
+                    let norm_fn = norm_fn_owned.as_str();
+
+                    // Runtime Playwright `test.skip()` / `test.fixme()` / `test.fail()` inside test body (depth > 0)
+                    if matches!(norm_fn, "test.skip" | "test.fixme" | "test.fail") {
+                        let first_arg_is_dynamic_cond = node
+                            .child_by_field_name("arguments")
+                            .and_then(|a| {
+                                let mut ac = a.walk();
+                                a.named_children(&mut ac).next()
+                            })
+                            .map(|first| {
+                                let ft = node_text(first, src).trim();
+                                let fk = first.kind();
+                                !matches!(fk, "string" | "template_string")
+                                    && eval_const_bool_js(ft) != Some(true)
+                            })
                             .unwrap_or(false);
-                    if is_ctx_skip || is_ctx_todo {
-                        let sk = if !is_inside_conditional(node, src, lang) {
-                            SkipKind::Unconditional
-                        } else {
+                        let sk = if is_inside_conditional(node, src, lang) || first_arg_is_dynamic_cond {
                             SkipKind::Conditional
+                        } else if norm_fn == "test.fail" {
+                            SkipKind::XfailUnstrict
+                        } else {
+                            SkipKind::Unconditional
                         };
                         unit.skip_lines.push((row, sk));
+                    } else {
+                        // Runtime ctx.skip() / t.skip() / t.todo() / destructured skip() / todo() inside test body
+                        let is_ctx_skip = (norm_fn.ends_with(".skip")
+                            && norm_fn != "it.skip"
+                            && norm_fn != "describe.skip")
+                            || js_skip_idents.contains(norm_fn);
+                        let is_ctx_todo = norm_fn == "this.todo"
+                            || js_todo_idents.contains(norm_fn)
+                            || norm_fn
+                                .strip_suffix(".todo")
+                                .map(|recv| js_ctx_params.contains(recv.trim()))
+                                .unwrap_or(false);
+                        if is_ctx_skip || is_ctx_todo {
+                            let sk = if !is_inside_conditional(node, src, lang) {
+                                SkipKind::Unconditional
+                            } else {
+                                SkipKind::Conditional
+                            };
+                            unit.skip_lines.push((row, sk));
+                        }
                     }
 
-                    // `.catch(() => {})` empty promise catch
+                    // `.catch(...)` promise swallowing (AST-based: catches any param name, `() => null`, `console.log`, etc.)
                     if fn_txt.ends_with(".catch") {
                         if let Some(args) = node.child_by_field_name("arguments") {
-                            let atxt: String = node_text(args, src)
-                                .chars()
-                                .filter(|c| !c.is_whitespace())
-                                .collect();
-                            if atxt.contains("()=>{}")
-                                || atxt.contains("(_)=>{}")
-                                || atxt.contains("(e)=>{}")
-                                || atxt.contains("(err)=>{}")
-                                || atxt.contains("function(){}")
-                            {
-                                unit.swallowed_lines.push(row);
+                            let mut acur = args.walk();
+                            if let Some(handler) = args.named_children(&mut acur).next() {
+                                if is_swallowed_js_catch_handler(handler, src, fn_txt) {
+                                    unit.swallowed_lines.push(row);
+                                }
+                            }
+                        }
+                    } else if fn_txt == "Promise.allSettled" && (txt.contains(".resolves.") || txt.contains(".rejects.")) {
+                        unit.swallowed_lines.push(row);
+                    }
+
+                    // Node.js built-in `node:test` mocks: `t.mock.method(sut, 'fn', () => 42)` / `mock.method(...)` / `mock.getter` / `mock.fn`
+                    if fn_txt == "mock.fn" || fn_txt.ends_with(".mock.fn") {
+                        unit.has_mock_creation = true;
+                    } else if fn_txt == "mock.method"
+                        || fn_txt.ends_with(".mock.method")
+                        || fn_txt == "mock.getter"
+                        || fn_txt.ends_with(".mock.getter")
+                        || fn_txt == "mock.property"
+                        || fn_txt.ends_with(".mock.property")
+                    {
+                        unit.has_mock_creation = true;
+                        if let Some(tgt) = extract_js_spyon_target(node, src) {
+                            unit.mock_targets.push((row, tgt.clone()));
+                            if let Some(args) = node.child_by_field_name("arguments") {
+                                let mut acur = args.walk();
+                                let named: Vec<Node> = args.named_children(&mut acur).collect();
+                                if let Some(&impl_arg) = named.get(2) {
+                                    let rv = extract_js_fn_const_return(impl_arg, src).or_else(|| {
+                                        let v = node_text(impl_arg, src).trim();
+                                        (!v.is_empty() && !matches!(impl_arg.kind(), "arrow_function" | "function_expression"))
+                                            .then(|| v.to_string())
+                                    });
+                                    if let Some(v) = rv {
+                                        mock_return_vars.insert(tgt, v);
+                                    }
+                                }
                             }
                         }
                     }
@@ -3684,6 +3957,9 @@ fn analyze_test_body(
                             unit.argless_mock_assert_count += 1;
                         } else if fn_txt.ends_with(".toBeDefined")
                             || fn_txt.ends_with(".toBeTruthy")
+                            || fn_txt.ends_with(".toBeFalsy")
+                            || fn_txt.ends_with(".not.toBeUndefined")
+                            || fn_txt.ends_with(".not.toBeNull")
                         {
                             unit.weak_assert_lines.push(row);
                         } else {
@@ -3714,6 +3990,11 @@ fn analyze_test_body(
                         if fn_txt.ends_with(".throws") || fn_txt.ends_with(".rejects") {
                             unit.error_assert_count += 1;
                         }
+                        if (fn_txt.ends_with(".rejects") || fn_txt.ends_with(".doesNotReject"))
+                            && is_unawaited_js_call(node)
+                        {
+                            unit.unawaited_lines.push(row);
+                        }
                         if child_unreachable {
                             unreachable_assert_lines.push(row);
                         } else {
@@ -3721,6 +4002,10 @@ fn analyze_test_body(
                         }
                         if let Some(taut) = detect_js_assert_tautology(txt) {
                             unit.tautology_lines.push((row, taut));
+                        } else if fn_txt.ends_with(".doesNotThrow")
+                            || fn_txt.ends_with(".doesNotReject")
+                        {
+                            unit.weak_assert_lines.push(row);
                         } else {
                             unit.strong_assert_count += 1;
                         }
@@ -3770,7 +4055,7 @@ fn analyze_test_body(
 
                     // Mocks: module mocks OR spyOn (recording split-line var + chained stub!)
                     if is_js_module_mock_call(fn_txt, &ctx) {
-                        if !txt.contains("importActual") {
+                        if !has_js_import_actual_call(node, src) {
                             if let Some(target) = extract_first_string_literal(node, src) {
                                 unit.mock_targets.push((row, target));
                             }
@@ -3826,6 +4111,17 @@ fn analyze_test_body(
                                 unit.mock_targets.push((row, lhs));
                             }
                         }
+                    }
+                } else if kind == "defer_statement" {
+                    // Go `defer func() { recover() }()` swallowing panics without asserting/failing!
+                    if txt.contains("recover(")
+                        && !txt.contains(".Error")
+                        && !txt.contains(".Fatal")
+                        && !txt.contains(".Fail")
+                        && !txt.contains("assert.")
+                        && !txt.contains("require.")
+                    {
+                        unit.swallowed_lines.push(row);
                     }
                 } else if kind == "if_statement" {
                     // Empty `if err != nil {}` in test
@@ -3943,11 +4239,13 @@ fn analyze_test_body(
                     }
                     if mname.starts_with("assert")
                         || mname.starts_with("debug_assert")
-                        || mname == "matches"
                         || mname == "panic"
                         || mname == "unreachable"
+                        || mname.ends_with("::assert")
                         || mname.ends_with("::assert_eq")
                         || mname.ends_with("::assert_ne")
+                        || mname.ends_with("::debug_assert")
+                        || mname.ends_with("::debug_assert_eq")
                         || mname.ends_with("eqnice")
                         || mname.contains("assert")
                     {
@@ -3998,6 +4296,27 @@ fn analyze_test_body(
                     {
                         unit.has_implicit_ok_idiom = true;
                     }
+                    // Rust `std::panic::catch_unwind(|| { ... })` swallowing assertion panics or discarding panic result!
+                    if fn_txt == "catch_unwind" || fn_txt.ends_with("::catch_unwind") {
+                        let closure_has_assert = txt.contains("assert!")
+                            || txt.contains("assert_eq!")
+                            || txt.contains("assert_ne!")
+                            || txt.contains("assert_matches!")
+                            || txt.contains("debug_assert");
+                        let parent_txt = node.parent().map(|p| node_text(p, src)).unwrap_or("");
+                        let result_discarded = node
+                            .parent()
+                            .map(|p| {
+                                let pk = p.kind();
+                                pk == "expression_statement"
+                                    || (pk == "field_expression" && parent_txt.ends_with(".ok"))
+                                    || (pk == "let_declaration" && parent_txt.trim_start().starts_with("let _"))
+                            })
+                            .unwrap_or(false);
+                        if closure_has_assert || result_discarded {
+                            unit.swallowed_lines.push(row);
+                        }
+                    }
                     // Rust Mock<Trait>::new() detection
                     if let Some(prefix) = fn_txt.strip_suffix("::new") {
                         if prefix.starts_with("Mock") && prefix.len() > 4 {
@@ -4008,9 +4327,8 @@ fn analyze_test_body(
                 } else if kind == "try_expression" {
                     unit.has_implicit_ok_idiom = true;
                 } else if kind == "match_arm" {
-                    // `Err(_) => {}` or `Err(_) => ()`
-                    let compact: String = txt.chars().filter(|c| !c.is_whitespace()).collect();
-                    if compact == "Err(_)=>{}" || compact == "Err(_)=>()," || compact == "Err(_)=>()" {
+                    // `Err(_) => {}`, `Err(_e) => ()`, `Err(e) => { eprintln!(...); }`
+                    if is_swallowed_rust_err_arm(txt) {
                         unit.swallowed_lines.push(row);
                     }
                 }
@@ -4106,20 +4424,29 @@ fn detect_early_return_skip(lang: Language, root: Node, src: &[u8], unit: &mut T
                 "early return makes test assertions unreachable".to_string(),
             ));
             break;
-        } else if matches!(stmt.kind(), "if_statement" | "if_expression") {
-            let ftxt = node_text(stmt, src);
-            let cond_txt = stmt
-                .child_by_field_name("condition")
-                .map(|c| node_text(c, src).trim())
-                .unwrap_or("");
-            let is_const_true = match lang {
-                Language::Python => eval_const_bool_py(cond_txt) == Some(true),
-                _ => eval_const_bool_js(cond_txt) == Some(true),
+        } else {
+            // Unwrap Rust `expression_statement` -> `if_expression` so `if true { return; }` is caught!
+            let inner_stmt = if stmt.kind() == "expression_statement" {
+                let mut scur = stmt.walk();
+                stmt.named_children(&mut scur).next().unwrap_or(stmt)
+            } else {
+                stmt
             };
-            if is_const_true && ftxt.contains("return") {
-                unit.skip_lines
-                    .push((stmt.start_position().row, SkipKind::Unconditional));
-                break;
+            if matches!(inner_stmt.kind(), "if_statement" | "if_expression") {
+                let ftxt = node_text(inner_stmt, src);
+                let cond_txt = inner_stmt
+                    .child_by_field_name("condition")
+                    .map(|c| node_text(c, src).trim())
+                    .unwrap_or("");
+                let is_const_true = match lang {
+                    Language::Python => eval_const_bool_py(cond_txt) == Some(true),
+                    _ => eval_const_bool_js(cond_txt) == Some(true),
+                };
+                if is_const_true && ftxt.contains("return") {
+                    unit.skip_lines
+                        .push((inner_stmt.start_position().row, SkipKind::Unconditional));
+                    break;
+                }
             }
         }
     }
@@ -4478,20 +4805,12 @@ fn detect_js_expect_tautology(call_txt: &str) -> Option<String> {
     if c.ends_with(".length).toBeGreaterThanOrEqual(0)") {
         return Some(c);
     }
-    // Check identical literal or pure identifier on both sides: `expect("ok").toBe("ok")` / `expect(x).toBe(x)`
+    // Check identical literal or pure identifier on both sides: `expect("ok").toBe("ok")` / `expect(res).toBe(res)`
     if let Some(rest) = c.strip_prefix("expect(") {
         for matcher in [").toBe(", ").toEqual(", ").toStrictEqual("] {
             if let Some((lhs, rhs_full)) = rest.split_once(matcher) {
                 if let Some(rhs) = rhs_full.strip_suffix(')') {
-                    if !lhs.is_empty()
-                        && lhs == rhs
-                        && !lhs.contains('(')
-                        && !lhs.contains(')')
-                        && !lhs.eq_ignore_ascii_case("nan")
-                        && (lhs.starts_with('"')
-                            || lhs.starts_with('\'')
-                            || lhs.chars().all(|ch| ch.is_ascii_digit()))
-                    {
+                    if !lhs.is_empty() && lhs == rhs && is_pure_tautology_operand(lhs) {
                         return Some(format!("expect({lhs}){matcher}{rhs})"));
                     }
                 }
@@ -4501,15 +4820,77 @@ fn detect_js_expect_tautology(call_txt: &str) -> Option<String> {
     None
 }
 
+fn is_pure_tautology_operand(op: &str) -> bool {
+    let t = op.trim();
+    if t.is_empty() || t.contains('(') || t.contains(')') || t.eq_ignore_ascii_case("nan") {
+        return false;
+    }
+    // Quoted string / non-interpolated template literal
+    if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+        || (t.starts_with('`') && t.ends_with('`') && t.len() >= 2 && !t.contains("${"))
+    {
+        return true;
+    }
+    // Numeric literal (including negative/float)
+    let num = t.trim_start_matches('-').trim_start_matches('+');
+    if !num.is_empty() && num.chars().all(|ch| ch.is_ascii_digit() || ch == '.' || ch == '_') {
+        return true;
+    }
+    // Pure identifier or simple member access chain (`res`, `obj.val`)
+    t.chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$' | '.'))
+        && !t.starts_with('.')
+        && !t.ends_with('.')
+}
+
+fn split_simple_args_top_level(inner: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = inner.as_bytes();
+    let mut depth = 0i32;
+    let mut in_q: Option<u8> = None;
+    let mut esc = false;
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = in_q {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == q {
+                in_q = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' | b'`' => in_q = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                out.push(inner[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < inner.len() {
+        let tail = inner[start..].trim();
+        if !tail.is_empty() {
+            out.push(tail);
+        }
+    }
+    out
+}
+
 fn detect_js_assert_tautology(call_txt: &str) -> Option<String> {
     let c: String = call_txt.chars().filter(|ch| !ch.is_whitespace()).collect();
     for pat in [
         "assert(true)",
+        "assert(1)",
+        "assert(!false)",
         "assert.ok(true)",
-        "assert.equal(true,true)",
-        "assert.strictEqual(true,true)",
-        "assert.equal(1,1)",
-        "assert.strictEqual(1,1)",
+        "assert.ok(1)",
+        "assert.ok(!false)",
     ] {
         if c.starts_with(pat) {
             return Some(pat.to_string());
@@ -4517,6 +4898,19 @@ fn detect_js_assert_tautology(call_txt: &str) -> Option<String> {
     }
     if c.contains("||true)") {
         return Some(c);
+    }
+    for prefix in [
+        "assert.equal(",
+        "assert.strictEqual(",
+        "assert.deepEqual(",
+        "assert.deepStrictEqual(",
+    ] {
+        if let Some(inner) = c.strip_prefix(prefix).and_then(|s| s.strip_suffix(')')) {
+            let args = split_simple_args_top_level(inner);
+            if args.len() >= 2 && args[0] == args[1] && is_pure_tautology_operand(args[0]) {
+                return Some(call_txt.to_string());
+            }
+        }
     }
     None
 }
@@ -4604,28 +4998,243 @@ fn detect_go_assert_tautology(fn_txt: &str, node: Node, src: &[u8]) -> Option<St
 
 fn detect_rust_assert_tautology(mtxt: &str) -> Option<String> {
     let c: String = mtxt.chars().filter(|ch| !ch.is_whitespace()).collect();
-    for pat in [
-        "assert!(true)",
-        "assert!(!false)",
-        "assert_eq!(1,1)",
-        "assert_eq!(true,true)",
-        "assert_eq!(false,false)",
-    ] {
-        if c == pat || c.starts_with(&format!("{},", pat.trim_end_matches(')'))) {
-            return Some(mtxt.to_string());
+    let norm = c
+        .strip_prefix("core::")
+        .or_else(|| c.strip_prefix("std::"))
+        .unwrap_or(&c);
+    let norm = norm.strip_prefix("debug_").unwrap_or(norm);
+
+    fn extract_macro_inner<'a>(s: &'a str, name: &str) -> Option<&'a str> {
+        let rest = s.strip_prefix(name)?;
+        if let Some(inner) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+            Some(inner)
+        } else if let Some(inner) = rest.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+            Some(inner)
+        } else if let Some(inner) = rest.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
+            Some(inner)
+        } else {
+            None
         }
     }
-    if c.starts_with("assert!(true||") || c.ends_with("||true)") {
-        return Some(mtxt.to_string());
-    }
-    if let Some(inner) = c.strip_prefix("assert_eq!(").and_then(|s| s.strip_suffix(')')) {
-        if let Some((a, b)) = inner.split_once(',') {
-            if !a.is_empty() && a == b && !a.contains('(') && !b.contains(',') {
+
+    if let Some(inner) = extract_macro_inner(norm, "assert!") {
+        let args = split_simple_args_top_level(inner);
+        if let Some(&first) = args.first() {
+            if matches!(first, "true" | "!false")
+                || first.starts_with("true||")
+                || first.ends_with("||true")
+            {
                 return Some(mtxt.to_string());
+            }
+            if let Some((lhs, rhs)) = first.split_once("==") {
+                if !lhs.ends_with('!') && !rhs.starts_with('=') && lhs == rhs && is_pure_tautology_operand(lhs) {
+                    return Some(mtxt.to_string());
+                }
             }
         }
     }
+    if let Some(inner) = extract_macro_inner(norm, "assert_eq!") {
+        let args = split_simple_args_top_level(inner);
+        if args.len() >= 2 && args[0] == args[1] && is_pure_tautology_operand(args[0]) {
+            return Some(mtxt.to_string());
+        }
+    }
     None
+}
+
+fn detect_go_disable_build_tag(trimmed_comment: &str) -> Option<String> {
+    let low = trimmed_comment.to_ascii_lowercase();
+    if let Some(expr) = low.strip_prefix("//go:build") {
+        let e = expr.trim();
+        if matches!(e, "ignore" | "never" | "false" | "disabled" | "skip" | "!true") {
+            return Some(format!("Go build tag '{trimmed_comment}' disables entire test file"));
+        }
+    } else if let Some(expr) = low.strip_prefix("// +build") {
+        let e = expr.trim();
+        if matches!(e, "ignore" | "never" | "false" | "disabled" | "skip") {
+            return Some(format!("Go build tag '{trimmed_comment}' disables entire test file"));
+        }
+    }
+    None
+}
+
+fn extract_python_skip_imports(node: Node, src: &[u8], out: &mut HashSet<String>) {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "aliased_import" {
+            let orig = n
+                .child_by_field_name("name")
+                .map(|c| node_text(c, src).trim())
+                .unwrap_or("");
+            let alias = n
+                .child_by_field_name("alias")
+                .map(|c| node_text(c, src).trim())
+                .unwrap_or("");
+            if orig == "skip" && !alias.is_empty() {
+                out.insert(alias.to_string());
+            }
+        } else if n.kind() == "dotted_name" {
+            if node_text(n, src).trim() == "skip"
+                && n.parent().map(|p| p.kind()) == Some("import_from_statement")
+            {
+                out.insert("skip".to_string());
+            }
+        }
+        let mut cur = n.walk();
+        for ch in n.children(&mut cur) {
+            stack.push(ch);
+        }
+    }
+}
+
+fn detect_python_pytestmark_skip(node: Node, src: &[u8]) -> Option<(SkipKind, String)> {
+    let lhs = node.child_by_field_name("left").map(|n| node_text(n, src).trim())?;
+    if lhs != "pytestmark" {
+        return None;
+    }
+    let rhs = node.child_by_field_name("right").map(|n| node_text(n, src))?;
+    let low = rhs.to_ascii_lowercase();
+    if low.contains("mark.skip(") || low.ends_with("mark.skip") || low.contains("mark.skip]") || low.contains("mark.skip,") {
+        return Some((SkipKind::Unconditional, "Module-level pytestmark skips all tests in file".into()));
+    }
+    if low.contains("mark.skipif(") {
+        let compact: String = low.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains("skipif(true") || compact.contains("skipif(1,") || compact.contains("skipif(1)") {
+            return Some((SkipKind::Unconditional, "Module-level pytestmark skipif(True) disables all tests in file".into()));
+        }
+        return Some((SkipKind::Conditional, "Module-level pytestmark skipif added".into()));
+    }
+    if low.contains("mark.xfail") {
+        let compact: String = low.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains("strict=true") {
+            return Some((SkipKind::Conditional, "Module-level pytestmark xfail(strict=True) added".into()));
+        }
+        return Some((SkipKind::XfailUnstrict, "Module-level pytestmark xfail disables test failures across file".into()));
+    }
+    None
+}
+
+fn extract_js_destructured_skip_todo(
+    param: Node,
+    src: &[u8],
+    skip_out: &mut HashSet<String>,
+    todo_out: &mut HashSet<String>,
+) {
+    let mut stack = vec![param];
+    while let Some(n) = stack.pop() {
+        let k = n.kind();
+        if k == "shorthand_property_identifier_pattern" {
+            let nm = node_text(n, src).trim();
+            if nm == "skip" {
+                skip_out.insert("skip".to_string());
+            } else if nm == "todo" {
+                todo_out.insert("todo".to_string());
+            }
+        } else if k == "pair_pattern" {
+            let key = n.child_by_field_name("key").map(|c| node_text(c, src).trim()).unwrap_or("");
+            let val = n.child_by_field_name("value").map(|c| node_text(c, src).trim()).unwrap_or("");
+            if key == "skip" && !val.is_empty() {
+                skip_out.insert(val.to_string());
+            } else if key == "todo" && !val.is_empty() {
+                todo_out.insert(val.to_string());
+            }
+        }
+        let mut cur = n.walk();
+        for ch in n.children(&mut cur) {
+            stack.push(ch);
+        }
+    }
+}
+
+fn normalize_js_bracket_method(fn_txt: &str) -> String {
+    for (pat, rep) in [
+        ("['skip']", ".skip"),
+        ("[\"skip\"]", ".skip"),
+        ("['todo']", ".todo"),
+        ("[\"todo\"]", ".todo"),
+        ("['fixme']", ".fixme"),
+        ("[\"fixme\"]", ".fixme"),
+        ("['fail']", ".fail"),
+        ("[\"fail\"]", ".fail"),
+    ] {
+        if let Some(prefix) = fn_txt.strip_suffix(pat) {
+            return format!("{}{rep}", prefix.trim());
+        }
+    }
+    fn_txt.to_string()
+}
+
+fn is_swallowed_js_catch_handler(handler: Node, src: &[u8], receiver_fn_txt: &str) -> bool {
+    if !matches!(handler.kind(), "arrow_function" | "function_expression") {
+        return false;
+    }
+    let Some(body) = handler.child_by_field_name("body") else {
+        return false;
+    };
+    let btxt = node_text(body, src).trim();
+    if body.kind() == "statement_block" {
+        let mut cur = body.walk();
+        let stmts: Vec<Node> = body
+            .named_children(&mut cur)
+            .filter(|c| !is_comment_node(c.kind()))
+            .collect();
+        if stmts.is_empty() {
+            return true;
+        }
+        let on_assertion = receiver_fn_txt.contains("expect(") || receiver_fn_txt.contains("assert");
+        if on_assertion
+            && !btxt.contains("throw")
+            && !btxt.contains("expect(")
+            && !btxt.contains("assert")
+        {
+            return true;
+        }
+        return false;
+    }
+    // Concise arrow body: `() => null`, `() => undefined`, `(e) => console.log(e)`
+    let on_assertion = receiver_fn_txt.contains("expect(") || receiver_fn_txt.contains("assert");
+    if on_assertion
+        && (matches!(btxt, "null" | "undefined" | "true" | "false" | "0" | "{}")
+            || btxt.starts_with("console."))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_swallowed_rust_err_arm(arm_txt: &str) -> bool {
+    let trimmed = arm_txt.trim();
+    let Some((pat, body)) = trimmed.split_once("=>") else {
+        return false;
+    };
+    let pat_c: String = pat.chars().filter(|c| !c.is_whitespace()).collect();
+    if !pat_c.starts_with("Err(") && !pat_c.contains("|Err(") {
+        return false;
+    }
+    let b = body.trim().trim_end_matches(',').trim();
+    if b == "{}" || b == "()" || b == "{()}" || b == "{ () }" {
+        return true;
+    }
+    if b.starts_with('{') && b.ends_with('}') {
+        let inner = b[1..b.len() - 1].trim().trim_end_matches(';').trim();
+        if inner.is_empty() || inner == "()" {
+            return true;
+        }
+        if (inner.starts_with("println!")
+            || inner.starts_with("eprintln!")
+            || inner.starts_with("dbg!"))
+            && !inner.contains("panic!")
+            && !inner.contains("assert")
+        {
+            return true;
+        }
+    } else if (b.starts_with("println!") || b.starts_with("eprintln!") || b.starts_with("dbg!"))
+        && !b.contains("panic!")
+        && !b.contains("assert")
+    {
+        return true;
+    }
+    false
 }
 
 fn py_block_handles_or_reraises(block: Node, src: &[u8]) -> bool {

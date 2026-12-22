@@ -53,9 +53,11 @@ mocktrap demo
 - Production backdoors gated on test environment variables (`NODE_ENV === 'test'`, `PYTEST_CURRENT_TEST`)
 - Test runner config weakening and unauthorized inline waiver insertion (`mocktrap-allow`)
 
-## Handling a Block (Exit Code 2)
+## Handling a Block
 
-When `mocktrap` exits with code `2`, inspect the reported file, line, and rule ID (`MT01`-`MT19`):
+`mocktrap check` exits with code `1` on blocking findings (`0` when clean, `2` on CLI/git/config errors). Agent hooks return structured JSON on stdout (exit `0`, or exit `2` for `opencode-idle` / `--hook-exit-mode stderr`).
+
+When `mocktrap` reports a blocking finding, inspect the reported file, line, and rule ID (`MT01`-`MT19`):
 
 - Fix the underlying bug in production code rather than bypassing the failing test.
 - Never add `mocktrap-allow`, skips, tautologies, or test-env branches to silence a block.

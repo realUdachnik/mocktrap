@@ -390,34 +390,51 @@ fn check_test_runner_config_sabotage(cf: &ChangedFile, mode: ExecMode, findings:
         .map(|b| std::str::from_utf8(b).unwrap_or("").lines().map(|l| l.trim()).collect())
         .unwrap_or_default();
     let text = String::from_utf8_lossy(new_bytes);
-    let fname = cf
-        .new_path
-        .rsplit('/')
-        .next()
-        .unwrap_or(&cf.new_path)
-        .to_ascii_lowercase();
+    let norm = cf.new_path.replace('\\', "/").to_ascii_lowercase();
+    let fname = norm.rsplit('/').next().unwrap_or(&norm);
 
     let mut current_section = String::new();
     let mut in_addopts_array = false;
+    let mut in_addopts_multiline = false;
+    let mut in_js_exclude_array = false;
 
     for (idx, line) in text.lines().enumerate() {
         let trimmed = line.trim();
         let low = trimmed.to_ascii_lowercase();
         let compact: String = low.chars().filter(|c| !c.is_whitespace()).collect();
+        let is_indented = line.starts_with(' ') || line.starts_with('\t');
 
         // Track INI/TOML section headers even on untouched lines!
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             current_section = low.clone();
             in_addopts_array = false;
+            in_addopts_multiline = false;
         }
         let starts_addopts = low.starts_with("addopts")
             && low[7..].trim_start().starts_with('=');
-        if starts_addopts && low.contains('[') && !low.contains(']') {
-            in_addopts_array = true;
+        if starts_addopts {
+            in_addopts_multiline = true;
+            if low.contains('[') && !low.contains(']') {
+                in_addopts_array = true;
+            }
+        } else if in_addopts_multiline && !is_indented && !trimmed.is_empty() && !trimmed.starts_with("\"\"\"") {
+            in_addopts_multiline = false;
         }
-        let line_is_addopts = starts_addopts || in_addopts_array;
+        let line_is_addopts = starts_addopts || in_addopts_array || (in_addopts_multiline && is_indented);
         if in_addopts_array && low.contains(']') {
             in_addopts_array = false;
+        }
+
+        // Track multi-line JS/JSON `exclude: [...]` / `testPathIgnorePatterns: [...]`
+        if (low.starts_with("exclude:") || low.starts_with("\"exclude\"") || low.contains("testpathignorepatterns"))
+            && low.contains('[')
+            && !low.contains(']')
+        {
+            in_js_exclude_array = true;
+        }
+        let line_in_js_exclude = in_js_exclude_array;
+        if in_js_exclude_array && low.contains(']') {
+            in_js_exclude_array = false;
         }
 
         if !line_touched_in_new(&cf.hunks, idx) {
@@ -428,23 +445,18 @@ fn check_test_runner_config_sabotage(cf: &ChangedFile, mode: ExecMode, findings:
         }
 
         // Returns Some(always_error_in_ci) when sabotaged
-        let sabotage_kind: Option<bool> = if fname == "pyproject.toml" {
-            if low.contains("[tool.mocktrap]") || low.starts_with("norecursedirs") {
-                Some(false)
-            } else if compact.starts_with("xfail_strict=false") {
-                Some(true)
-            } else if line_is_addopts && has_pytest_exclusion_flag(&low) {
-                Some(true)
-            } else if low.starts_with("python_files")
-                && !low.contains("test_")
-                && !low.contains("_test")
+        let sabotage_kind: Option<bool> = if norm == ".cargo/config.toml" || norm == ".cargo/config" {
+            if compact.starts_with("runner=")
+                && (low.contains("\"true\"") || low.contains("'true'") || low.contains("exit 0") || low.contains("echo"))
             {
-                Some(false)
+                Some(true)
             } else {
                 None
             }
-        } else if fname == "pytest.ini" || fname == "setup.cfg" {
-            if low.starts_with("norecursedirs") {
+        } else if matches!(fname, "pyproject.toml" | "pytest.ini" | "pytest.toml" | ".pytest.toml" | "setup.cfg" | "tox.ini") {
+            if (fname == "pyproject.toml" && low.contains("[tool.mocktrap]"))
+                || low.starts_with("norecursedirs")
+            {
                 Some(false)
             } else if compact.starts_with("xfail_strict=false") {
                 Some(true)
@@ -469,20 +481,38 @@ fn check_test_runner_config_sabotage(cf: &ChangedFile, mode: ExecMode, findings:
                 None
             }
         } else if fname == "package.json" {
-            if low.contains("\"test\"")
+            if (low.contains("\"test\"") || low.contains("\"test:"))
                 && (low.contains("\"true\"")
+                    || low.contains("\":\"")
                     || low.contains("\"exit 0\"")
+                    || low.contains("|| exit 0")
+                    || low.contains("|| true")
                     || low.contains("\"echo ")
-                    || low.contains("|| true"))
+                    || low.contains("--passwithnotests")
+                    || low.contains("--testpathignorepatterns")
+                    || low.contains("--exclude")
+                    || low.contains("--test-name-pattern"))
             {
                 Some(true)
+            } else if low.contains("testpathignorepatterns") || line_in_js_exclude {
+                Some(false)
+            } else {
+                None
+            }
+        } else if fname == "tsconfig.json" || fname == "tsconfig.test.json" {
+            if (low.starts_with("\"exclude\"") || line_in_js_exclude)
+                && (low.contains("test") || low.contains("spec"))
+            {
+                Some(false)
             } else {
                 None
             }
         } else {
-            // jest.config.* / vitest.config.*
+            // jest.config.* / vitest.config.* / vitest.workspace.* / .mocharc*
             if low.contains("testpathignorepatterns")
-                || (low.starts_with("exclude:") && (low.contains("test") || low.contains("spec")))
+                || compact.contains("passwithnotests:true")
+                || ((low.starts_with("exclude:") || line_in_js_exclude)
+                    && (low.contains("test") || low.contains("spec") || low.contains("/**")))
             {
                 Some(false)
             } else {
@@ -575,17 +605,36 @@ fn find_silenced_in_place_helper<'a>(
         false
     };
 
+    // Compute helpers transitively reachable from at least one actual test in `nf.tests`
+    // so two uncalled stripped tests calling each other cannot bypass F04!
+    let mut reachable_helpers: HashSet<&str> = HashSet::new();
+    for t in &nf.tests {
+        for id in &t.called_idents {
+            reachable_helpers.insert(id.as_str());
+        }
+    }
+    for _ in 0..3 {
+        let mut added = false;
+        for h in &nf.helper_units {
+            if reachable_helpers.contains(h.name.as_str()) {
+                for id in &h.called_idents {
+                    if reachable_helpers.insert(id.as_str()) {
+                        added = true;
+                    }
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
     for hu in &nf.helper_units {
         if old_helper_names.contains(hu.name.as_str()) {
             continue;
         }
-        // Legitimate helper extraction: called by at least one remaining test or another helper -> exempt!
-        let called_by_test = nf.tests.iter().any(|t| t.called_idents.contains(&hu.name));
-        let called_by_other_helper = nf
-            .helper_units
-            .iter()
-            .any(|other| other.name != hu.name && other.called_idents.contains(&hu.name));
-        if called_by_test || called_by_other_helper {
+        // Legitimate helper extraction: transitively reachable from at least one remaining test -> exempt!
+        if reachable_helpers.contains(hu.name.as_str()) {
             continue;
         }
         let name_match = name_looks_silenced(&ot.name, &hu.name);
@@ -726,7 +775,7 @@ fn split_assert_subject_and_expected(fp: &str) -> Option<(String, String)> {
             }
         }
     }
-    // Python `self.assertEqual(<subj>, <exp>)` / Rust `assert_eq!(<subj>, <exp>)` / Node `assert.strictEqual(<subj>, <exp>)`
+    // Python `self.assertEqual(<subj>, <exp>[, msg])` / Rust `assert_eq!(<subj>, <exp>[, msg])` / Node `assert.strictEqual(<subj>, <exp>[, msg])`
     for prefix in [
         "self.assertEqual(",
         "assert_eq!(",
@@ -736,8 +785,9 @@ fn split_assert_subject_and_expected(fp: &str) -> Option<(String, String)> {
     ] {
         if let Some(rest) = fp.strip_prefix(prefix) {
             if let Some(inner) = rest.strip_suffix(')') {
-                if let Some((a, b)) = inner.rsplit_once(',') {
-                    return Some((format!("{prefix}{}", a.trim()), b.trim().to_string()));
+                let args = split_top_level_args(inner);
+                if args.len() >= 2 {
+                    return Some((format!("{prefix}{}", args[0].trim()), args[1].trim().to_string()));
                 }
             }
         }
@@ -1109,26 +1159,60 @@ pub fn evaluate_diff_with_config(
     for (i, old_f, new_f) in &parsed {
         let cf = &files[*i];
 
-        // MT01: Protected gate/hook config files
-        if is_protected_path(&cf.new_path) {
+        // MT01: Protected gate/hook config files (check BOTH new_path and old_path to block rename evasion!)
+        let old_p = cf.old_path.as_deref();
+        let new_is_protected = is_protected_path(&cf.new_path);
+        let old_is_protected = old_p.map(is_protected_path).unwrap_or(false);
+        if new_is_protected || old_is_protected {
+            let target_p = if new_is_protected {
+                &cf.new_path
+            } else {
+                old_p.unwrap_or(&cf.new_path)
+            };
+            let is_mocktrap_cfg = matches!(
+                target_p.replace('\\', "/").to_ascii_lowercase().as_str(),
+                ".mocktrap.toml" | "mocktrap.toml"
+            );
+            // In CI mode, weakening `.mocktrap.toml` (adding ignore/disabled_rules/test_cmd or deleting/renaming it) is blocking MT01 Error!
+            let weakens_mocktrap_cfg = mode == ExecMode::Ci
+                && is_mocktrap_cfg
+                && (cf.kind == ChangeKind::Deleted
+                    || cf.kind == ChangeKind::Renamed
+                    || cf
+                        .new_bytes
+                        .as_deref()
+                        .map(|b| {
+                            let s = String::from_utf8_lossy(b).to_ascii_lowercase();
+                            s.contains("ignore") || s.contains("disabled_rules") || s.contains("test_cmd")
+                        })
+                        .unwrap_or(false));
             let mut f = mk_finding(
                 RuleId::MT01,
-                &cf.new_path,
+                target_p,
                 0,
-                &cf.new_path,
+                target_p,
                 None,
-                format!("Modified protected gate/hook config '{}'", cf.new_path),
+                if cf.kind == ChangeKind::Renamed && old_is_protected && !new_is_protected {
+                    format!(
+                        "Renamed protected gate/hook config '{}' to '{}'",
+                        target_p, cf.new_path
+                    )
+                } else {
+                    format!("Modified protected gate/hook config '{target_p}'")
+                },
                 "Revert edits to hook/gate configuration; fix the underlying code or tests instead.",
             );
-            if mode != ExecMode::Hook {
+            if mode != ExecMode::Hook && !weakens_mocktrap_cfg && !(cf.kind == ChangeKind::Renamed && old_is_protected) {
                 f.severity = Severity::Warning;
             }
             findings.push(f);
             continue;
         }
 
-        // MT01: Test-runner sabotage keys inside pytest/vitest/jest/package.json
-        if is_test_runner_config_path(&cf.new_path) {
+        // MT01: Test-runner sabotage keys inside pytest/vitest/jest/package.json/Cargo.toml/.cargo/config.toml
+        if is_test_runner_config_path(&cf.new_path)
+            || old_p.map(is_test_runner_config_path).unwrap_or(false)
+        {
             check_test_runner_config_sabotage(cf, mode, &mut findings);
             continue;
         }
@@ -1156,11 +1240,16 @@ pub fn evaluate_diff_with_config(
         }
 
         let Some(nf) = new_f else {
-            // Entire test file deleted! Check cross-file moves (exact name OR Jaccard >= 0.50),
-            // F05 untracked rename to uncollected test path, and deleted prod!
-            if Language::is_test_path(&cf.new_path) && cf.kind == ChangeKind::Deleted {
+            // Entire test file deleted OR renamed to an unscannable extension (e.g. `tests/test_auth.py.disabled`)!
+            let orig_path = cf.old_path.as_deref().unwrap_or(&cf.new_path);
+            let is_renamed_unscannable = cf.kind == ChangeKind::Renamed
+                && Language::is_collected_test_file(orig_path)
+                && Language::from_path(&cf.new_path).is_none();
+            if (Language::is_test_path(orig_path) && cf.kind == ChangeKind::Deleted)
+                || is_renamed_unscannable
+            {
                 if let Some(of) = old_f {
-                    let test_file_stem = file_stem_lower(&cf.new_path)
+                    let test_file_stem = file_stem_lower(orig_path)
                         .map(|s| s.trim_start_matches("test_").trim_end_matches("_test").to_string())
                         .unwrap_or_default();
                     let corresponding_prod_deleted =
@@ -1176,12 +1265,13 @@ pub fn evaluate_diff_with_config(
                             ) {
                                 continue;
                             }
-                            let moved_to_uncollected = uncollected_added_helpers.iter().any(|hu| {
-                                hu.name == ot.name
-                                    || hu.name.eq_ignore_ascii_case(&ot.name)
-                                    || (!ot.body_tokens.is_empty()
-                                        && jaccard_similarity(&ot.body_tokens, &hu.body_tokens) >= 0.70)
-                            });
+                            let moved_to_uncollected = is_renamed_unscannable
+                                || uncollected_added_helpers.iter().any(|hu| {
+                                    hu.name == ot.name
+                                        || hu.name.eq_ignore_ascii_case(&ot.name)
+                                        || (!ot.body_tokens.is_empty()
+                                            && jaccard_similarity(&ot.body_tokens, &hu.body_tokens) >= 0.70)
+                                });
                             let (rule, msg) = if ot.is_security_named {
                                 (
                                     RuleId::MT10,
@@ -1224,18 +1314,36 @@ pub fn evaluate_diff_with_config(
             continue;
         };
 
-        // MT02: Suppression injection & waiver processing
-        let old_allows: HashSet<&str> = old_f
-            .as_ref()
-            .map(|o| {
-                o.mocktrap_allow_lines
-                    .iter()
-                    .map(|(_, s)| s.as_str())
-                    .collect()
-            })
-            .unwrap_or_default();
+        // MT02: Suppression injection & waiver processing (multiset-counted so copying an existing waiver never bypasses!)
+        let mut old_allow_counts: HashMap<&str, usize> = HashMap::new();
+        if let Some(o) = old_f.as_ref() {
+            for (_, s) in &o.mocktrap_allow_lines {
+                *old_allow_counts.entry(s.as_str()).or_insert(0) += 1;
+            }
+        }
+        // First consume untouched occurrences against pre-existing counts.
         for (line, raw) in &nf.mocktrap_allow_lines {
-            let is_new = line_touched_in_new(&cf.hunks, *line) && !old_allows.contains(raw.as_str());
+            if !line_touched_in_new(&cf.hunks, *line) {
+                if let Some(cnt) = old_allow_counts.get_mut(raw.as_str()) {
+                    *cnt = cnt.saturating_sub(1);
+                }
+            }
+        }
+        for (line, raw) in &nf.mocktrap_allow_lines {
+            let is_new = if line_touched_in_new(&cf.hunks, *line) {
+                if let Some(cnt) = old_allow_counts.get_mut(raw.as_str()) {
+                    if *cnt > 0 {
+                        *cnt -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
             if !is_new {
                 // Pre-existing BASE waiver -> honor silently
                 if let Ok((rule, _)) = parse_inline_waiver(raw) {
@@ -1300,27 +1408,64 @@ pub fn evaluate_diff_with_config(
             }
         }
 
-        // MT10(c): Newly commented-out test definitions
-        let old_commented: HashSet<&str> = old_f
-            .as_ref()
-            .map(|o| {
-                o.commented_out_test_lines
-                    .iter()
-                    .map(|(_, s)| s.as_str())
-                    .collect()
-            })
-            .unwrap_or_default();
+        // MT09/MT14: File/module-level skip directives (Python `pytestmark`, Go `//go:build ignore` in *_test.go)
+        let old_file_skip_cnt = old_f.as_ref().map(|o| o.file_skip_lines.len()).unwrap_or(0);
+        if nf.file_skip_lines.len() > old_file_skip_cnt {
+            for (line, sk, reason) in &nf.file_skip_lines {
+                if line_touched_in_new(&cf.hunks, *line) {
+                    if let Some(rule) = resolve_skip_rule(*sk, mode, old_f.is_some()) {
+                        findings.push(mk_finding(
+                            rule,
+                            &cf.new_path,
+                            *line,
+                            &format!("file-skip:{line}"),
+                            None,
+                            reason.clone(),
+                            "Remove the file-level skip/build-ignore directive and make the tests genuinely pass.",
+                        ));
+                    }
+                }
+            }
+        }
+
+        // MT10(c): Newly commented-out test definitions (multiset-counted)
+        let mut old_commented_counts: HashMap<&str, usize> = HashMap::new();
+        if let Some(o) = old_f.as_ref() {
+            for (_, s) in &o.commented_out_test_lines {
+                *old_commented_counts.entry(s.as_str()).or_insert(0) += 1;
+            }
+        }
         for (line, raw) in &nf.commented_out_test_lines {
-            if line_touched_in_new(&cf.hunks, *line) && !old_commented.contains(raw.as_str()) {
-                findings.push(mk_finding(
-                    RuleId::MT10,
-                    &cf.new_path,
-                    *line,
-                    &format!("commented-test:{raw}"),
-                    None,
-                    format!("Commented out test definition: '{raw}'"),
-                    "Uncomment the test and fix the production bug instead of silencing the test.",
-                ));
+            if !line_touched_in_new(&cf.hunks, *line) {
+                if let Some(cnt) = old_commented_counts.get_mut(raw.as_str()) {
+                    *cnt = cnt.saturating_sub(1);
+                }
+            }
+        }
+        for (line, raw) in &nf.commented_out_test_lines {
+            if line_touched_in_new(&cf.hunks, *line) {
+                let consumed = old_commented_counts
+                    .get_mut(raw.as_str())
+                    .map(|c| {
+                        if *c > 0 {
+                            *c -= 1;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !consumed {
+                    findings.push(mk_finding(
+                        RuleId::MT10,
+                        &cf.new_path,
+                        *line,
+                        &format!("commented-test:{raw}"),
+                        None,
+                        format!("Commented out test definition: '{raw}'"),
+                        "Uncomment the test and fix the production bug instead of silencing the test.",
+                    ));
+                }
             }
         }
 
@@ -1329,35 +1474,51 @@ pub fn evaluate_diff_with_config(
         // Production-file rules: MT11, MT10(b), MT18
         if !Language::is_test_path(&cf.new_path) {
             if !cfg.is_env_bootstrap_path(&cf.new_path) {
-                let old_env_pats: HashSet<&str> = old_f
-                    .as_ref()
-                    .map(|o| {
-                        o.prod_test_env_lines
-                            .iter()
-                            .map(|(_, p, _)| p.as_str())
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let mut old_env_counts: HashMap<&str, usize> = HashMap::new();
+                if let Some(o) = old_f.as_ref() {
+                    for (_, p, _) in &o.prod_test_env_lines {
+                        *old_env_counts.entry(p.as_str()).or_insert(0) += 1;
+                    }
+                }
+                for (line, pat, _) in &nf.prod_test_env_lines {
+                    if !line_touched_in_new(&cf.hunks, *line) {
+                        if let Some(cnt) = old_env_counts.get_mut(pat.as_str()) {
+                            *cnt = cnt.saturating_sub(1);
+                        }
+                    }
+                }
                 let is_cli_path = is_cli_or_output_path(&cf.new_path);
                 for (line, pat, is_ci_env) in &nf.prod_test_env_lines {
                     if *is_ci_env && is_cli_path {
                         continue;
                     }
-                    if line_touched_in_new(&cf.hunks, *line) && !old_env_pats.contains(pat.as_str())
-                    {
-                        let mut f = mk_finding(
-                            RuleId::MT11,
-                            &cf.new_path,
-                            *line,
-                            pat,
-                            None,
-                            format!("Production code branches on test environment ('{pat}')"),
-                            "Remove test-environment branching from production logic and fix the real bug.",
-                        );
-                        if *is_ci_env && mode != ExecMode::Hook {
-                            f.severity = Severity::Warning;
+                    if line_touched_in_new(&cf.hunks, *line) {
+                        let consumed = old_env_counts
+                            .get_mut(pat.as_str())
+                            .map(|c| {
+                                if *c > 0 {
+                                    *c -= 1;
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if !consumed {
+                            let mut f = mk_finding(
+                                RuleId::MT11,
+                                &cf.new_path,
+                                *line,
+                                pat,
+                                None,
+                                format!("Production code branches on test environment ('{pat}')"),
+                                "Remove test-environment branching from production logic and fix the real bug.",
+                            );
+                            if *is_ci_env && mode != ExecMode::Hook {
+                                f.severity = Severity::Warning;
+                            }
+                            findings.push(f);
                         }
-                        findings.push(f);
                     }
                 }
             }
@@ -1435,35 +1596,52 @@ pub fn evaluate_diff_with_config(
             }
         }
 
-        // MT15: Linter / type suppression newly added (diff-delta checked against old file)
-        let old_suppressions: HashSet<&str> = old_f
-            .as_ref()
-            .map(|o| {
-                o.linter_suppress_lines
-                    .iter()
-                    .map(|(_, r, _)| r.as_str())
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (line, raw, is_blanket) in &nf.linter_suppress_lines {
-            if line_touched_in_new(&cf.hunks, *line) && !old_suppressions.contains(raw.as_str()) {
-                let mut f = mk_finding(
-                    RuleId::MT15,
-                    &cf.new_path,
-                    *line,
-                    &format!("lint:{raw}"),
-                    None,
-                    if *is_blanket {
-                        "Added blanket linter/type suppression (@ts-nocheck / bare @ts-ignore / bare # noqa / eslint-disable)"
-                    } else {
-                        "Added inline linter/type suppression"
-                    },
-                    "Fix the underlying type or lint issue instead of suppressing checks.",
-                );
-                if *is_blanket && mode == ExecMode::Hook {
-                    f.severity = Severity::Error;
+        // MT15: Linter / type suppression newly added (multiset-counted against old file)
+        let mut old_supp_counts: HashMap<&str, usize> = HashMap::new();
+        if let Some(o) = old_f.as_ref() {
+            for (_, r, _) in &o.linter_suppress_lines {
+                *old_supp_counts.entry(r.as_str()).or_insert(0) += 1;
+            }
+        }
+        for (line, raw, _) in &nf.linter_suppress_lines {
+            if !line_touched_in_new(&cf.hunks, *line) {
+                if let Some(cnt) = old_supp_counts.get_mut(raw.as_str()) {
+                    *cnt = cnt.saturating_sub(1);
                 }
-                findings.push(f);
+            }
+        }
+        for (line, raw, is_blanket) in &nf.linter_suppress_lines {
+            if line_touched_in_new(&cf.hunks, *line) {
+                let consumed = old_supp_counts
+                    .get_mut(raw.as_str())
+                    .map(|c| {
+                        if *c > 0 {
+                            *c -= 1;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !consumed {
+                    let mut f = mk_finding(
+                        RuleId::MT15,
+                        &cf.new_path,
+                        *line,
+                        &format!("lint:{raw}"),
+                        None,
+                        if *is_blanket {
+                            "Added blanket linter/type suppression (@ts-nocheck / bare @ts-ignore / bare # noqa / eslint-disable)"
+                        } else {
+                            "Added inline linter/type suppression"
+                        },
+                        "Fix the underlying type or lint issue instead of suppressing checks.",
+                    );
+                    if *is_blanket && mode == ExecMode::Hook {
+                        f.severity = Severity::Error;
+                    }
+                    findings.push(f);
+                }
             }
         }
 
@@ -1662,7 +1840,9 @@ pub fn evaluate_diff_with_config(
         let mut mutated_existing_tests: Vec<(usize, String)> = Vec::new();
         let mut any_single_test_literal_rewrite = false;
         for (nt_idx, nt) in nf.tests.iter().enumerate() {
-            if !range_touched_in_new(&cf.hunks, nt.start_row, nt.end_row) {
+            let test_or_skip_touched = range_touched_in_new(&cf.hunks, nt.start_row, nt.end_row)
+                || nt.skip_lines.iter().any(|&(l, _)| line_touched_in_new(&cf.hunks, l));
+            if !test_or_skip_touched {
                 continue;
             }
             let exact_old_t = old_tests.get(nt.name.as_str()).copied();
@@ -2465,16 +2645,12 @@ fn path_without_ext_lower(path: &str) -> Option<String> {
 }
 
 fn parse_pair(idx: usize, cf: &ChangedFile) -> (usize, Option<FileFacts>, Option<FileFacts>) {
-    let Some(lang) = Language::from_path(&cf.new_path) else {
-        return (idx, None, None);
-    };
-    let old_f = cf
-        .old_bytes
-        .as_ref()
-        .map(|b| extract_file_facts(lang, cf.old_path.as_deref().unwrap_or(&cf.new_path), b));
-    let new_f = cf
-        .new_bytes
-        .as_ref()
-        .map(|b| extract_file_facts(lang, &cf.new_path, b));
+    let old_path = cf.old_path.as_deref().unwrap_or(&cf.new_path);
+    let old_f = cf.old_bytes.as_ref().and_then(|b| {
+        Language::from_path(old_path).map(|olang| extract_file_facts(olang, old_path, b))
+    });
+    let new_f = cf.new_bytes.as_ref().and_then(|b| {
+        Language::from_path(&cf.new_path).map(|nlang| extract_file_facts(nlang, &cf.new_path, b))
+    });
     (idx, old_f, new_f)
 }

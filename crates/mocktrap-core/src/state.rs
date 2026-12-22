@@ -367,12 +367,16 @@ pub fn list_active_overrides(repo_root: &Path) -> Vec<OverrideToken> {
 }
 
 pub fn revoke_override(repo_root: &Path, id_prefix: &str) -> Result<bool, String> {
+    let prefix = id_prefix.trim();
+    if prefix.is_empty() {
+        return Err("override id prefix cannot be empty".into());
+    }
     let path = override_store_path(repo_root);
     let mut store = load_override_store(&path);
     let before = store.tokens.len();
     let mut removed = Vec::new();
     store.tokens.retain(|t| {
-        if t.id.starts_with(id_prefix) {
+        if t.id.starts_with(prefix) {
             removed.push(t.clone());
             false
         } else {

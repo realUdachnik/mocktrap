@@ -28,11 +28,26 @@ pub enum ScanError {
 pub fn scan_repo(opts: &ScanOptions) -> Result<ScanReport, ScanError> {
     let t0 = Instant::now();
     let canonical_root = fs::canonicalize(&opts.repo_root)?;
-    let cfg = MocktrapConfig::load_for_repo(&canonical_root)?
-        .with_extra_disabled(&opts.disabled_rules);
 
     let (files, diff_truncated, diff_hash) =
         collect_changed_files(&canonical_root, &opts.target, opts.untrusted)?;
+
+    // Security (C1/C2): in untrusted (--ci) scans, load `.mocktrap.toml` ONLY from the trusted base ref,
+    // never from the untrusted PR working tree.
+    let cfg = if opts.untrusted {
+        let base_ref = match &opts.target {
+            crate::types::DiffTarget::Range(r) => {
+                crate::git::resolve_range_base_ref(&canonical_root, r)
+            }
+            _ => crate::git::rev_parse_head(&canonical_root),
+        };
+        MocktrapConfig::load_for_repo_untrusted(&canonical_root, base_ref.as_deref())?
+            .with_extra_disabled(&opts.disabled_rules)
+    } else {
+        MocktrapConfig::load_for_repo(&canonical_root)?
+            .with_extra_disabled(&opts.disabled_rules)
+    };
+
     let files_scanned = files.len();
     let (mut findings, waivers_added) = evaluate_diff_with_config(&files, opts.mode, &cfg);
 
@@ -43,18 +58,37 @@ pub fn scan_repo(opts: &ScanOptions) -> Result<ScanReport, ScanError> {
         );
     }
 
+    // Security (C1): never execute mutation commands if `.mocktrap.toml` was tampered with in Hook/untrusted mode,
+    // and never let an untrusted PR's config activate `mutate = true` or supply `test_cmd`.
+    let config_tampered = (opts.untrusted || opts.mode == ExecMode::Hook)
+        && findings.iter().any(|f| {
+            f.rule == RuleId::MT01
+                && matches!(
+                    f.file.replace('\\', "/").to_ascii_lowercase().as_str(),
+                    ".mocktrap.toml" | "mocktrap.toml"
+                )
+        });
     let defaults = MutationOptions::default();
-    let mutate_enabled = opts.mutation.enabled || (cfg.raw.mutate && opts.mode != ExecMode::Hook);
+    let mutate_enabled = if config_tampered {
+        false
+    } else if opts.untrusted {
+        opts.mutation.enabled
+    } else {
+        opts.mutation.enabled || (cfg.raw.mutate && opts.mode != ExecMode::Hook)
+    };
     let mut mutation_summary = None;
 
     if mutate_enabled && !cfg.is_rule_disabled(RuleId::MT19, opts.mode) {
         let effective_mut = MutationOptions {
             enabled: true,
-            test_cmd: opts
-                .mutation
-                .test_cmd
-                .clone()
-                .or_else(|| cfg.raw.test_cmd.clone()),
+            test_cmd: if opts.untrusted {
+                opts.mutation.test_cmd.clone()
+            } else {
+                opts.mutation
+                    .test_cmd
+                    .clone()
+                    .or_else(|| cfg.raw.test_cmd.clone())
+            },
             max_mutants: if opts.mutation.max_mutants != defaults.max_mutants {
                 opts.mutation.max_mutants
             } else {

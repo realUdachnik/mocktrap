@@ -178,6 +178,22 @@ impl MocktrapConfig {
         Ok(Self::default())
     }
 
+    /// Load `.mocktrap.toml` strictly from a trusted base ref (for untrusted PR / CI scans).
+    /// Never reads `.mocktrap.toml` from an untrusted PR working tree.
+    pub fn load_for_repo_untrusted(
+        repo_root: &Path,
+        base_ref: Option<&str>,
+    ) -> Result<Self, ConfigError> {
+        if let Some(bref) = base_ref {
+            for candidate in [".mocktrap.toml", "mocktrap.toml"] {
+                if let Some(content) = crate::git::read_file_at_ref(repo_root, bref, candidate) {
+                    return Self::from_toml_str(&content, Some(candidate.to_string()));
+                }
+            }
+        }
+        Ok(Self::default())
+    }
+
     pub fn with_extra_disabled(mut self, rules: &[RuleId]) -> Self {
         for &r in rules {
             self.disabled_rules.insert(r);
@@ -186,9 +202,11 @@ impl MocktrapConfig {
     }
 
     /// Returns true if `rel_path` matches a user-configured ignore glob.
-    /// Never ignores protected gate/hook config files in Hook mode.
+    /// Never ignores protected gate/hook config files in Hook or CI mode.
     pub fn is_ignored(&self, rel_path: &str, mode: ExecMode) -> bool {
-        if mode == ExecMode::Hook && crate::git::is_protected_path(rel_path) {
+        if matches!(mode, ExecMode::Hook | ExecMode::Ci)
+            && crate::git::is_protected_path(rel_path)
+        {
             return false;
         }
         let norm = rel_path.replace('\\', "/");
@@ -200,9 +218,9 @@ impl MocktrapConfig {
         self.env_bootstrap_set.is_match(&norm)
     }
 
-    /// Check whether a rule is disabled. In Hook mode, MT01 and MT02 are NEVER disableable.
+    /// Check whether a rule is disabled. In Hook and CI modes, MT01 and MT02 are NEVER disableable.
     pub fn is_rule_disabled(&self, rule: RuleId, mode: ExecMode) -> bool {
-        if mode == ExecMode::Hook && rule.is_meta_evasion() {
+        if matches!(mode, ExecMode::Hook | ExecMode::Ci) && rule.is_meta_evasion() {
             return false;
         }
         self.disabled_rules.contains(&rule)

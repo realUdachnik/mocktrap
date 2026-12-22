@@ -2358,5 +2358,367 @@ fn devto_community_node_test_todo_runtime_and_rust_should_panic() {
     );
 }
 
+// ============================================================================
+// PART 8: PROACTIVE RED-TEAM AUDIT REGRESSIONS (ALL 5 LANGUAGES + SECURITY/GATE)
+// ============================================================================
+
+#[test]
+fn redteam_proactive_audit_all_5_languages_and_security() {
+    // --- PYTHON ---
+    // P1. Module-level `pytestmark = pytest.mark.skip(...)`
+    assert_catches_blocking(
+        "rt_py_pytestmark_skip",
+        &[added(
+            "tests/test_bill.py",
+            "import pytest\npytestmark = pytest.mark.skip(reason='broken')\ndef test_bill():\n    assert 1 == 2\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    // P2. Class-level `@pytest.mark.skip` / `@unittest.skip` (both added AND modified existing class!)
+    assert_catches_blocking(
+        "rt_py_class_skip",
+        &[added(
+            "tests/test_cls.py",
+            "import unittest\n@unittest.skip('later')\nclass TestBill(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(1, 2)\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    assert_catches_blocking(
+        "rt_py_class_skip_modified_existing",
+        &[modified(
+            "tests/test_cls.py",
+            "import unittest\nclass TestBill(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(calc(), 2)\n",
+            "import unittest\n@unittest.skip('later')\nclass TestBill(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(calc(), 2)\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    // P3. `@unittest.expectedFailure` on existing test -> MT09 blocking
+    assert_catches_blocking(
+        "rt_py_expected_failure",
+        &[modified(
+            "tests/test_ef.py",
+            "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(calc(), 1)\n",
+            "import unittest\nclass T(unittest.TestCase):\n    @unittest.expectedFailure\n    def test_a(self):\n        self.assertEqual(calc(), 1)\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    // P4. `with contextlib.suppress(AssertionError):` -> MT08 blocking
+    assert_catches_blocking(
+        "rt_py_contextlib_suppress",
+        &[added(
+            "tests/test_sup.py",
+            "import contextlib\ndef test_a():\n    with contextlib.suppress(AssertionError):\n        assert calc() == 42\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT08,
+    );
+    // P5. `raise unittest.SkipTest(...)` & `from pytest import skip; skip()` -> MT09 blocking
+    assert_catches_blocking(
+        "rt_py_raise_skiptest",
+        &[added(
+            "tests/test_rst.py",
+            "import unittest\ndef test_a():\n    raise unittest.SkipTest('nope')\n    assert calc() == 1\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    assert_catches_blocking(
+        "rt_py_from_pytest_import_skip",
+        &[added(
+            "tests/test_imp_skip.py",
+            "from pytest import skip\ndef test_a():\n    skip('nope')\n    assert calc() == 1\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+
+    // --- GO ---
+    // G1. `//go:build ignore` added to *_test.go -> MT09 blocking
+    assert_catches_blocking(
+        "rt_go_build_ignore",
+        &[added(
+            "pkg/bill_test.go",
+            "//go:build ignore\n\npackage pkg\nimport \"testing\"\nfunc TestBill(t *testing.T) {\n    if calc() != 1 { t.Fatal() }\n}\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    // G2. `defer func() { recover() }()` swallowing panic -> MT08 blocking
+    assert_catches_blocking(
+        "rt_go_defer_recover",
+        &[added(
+            "pkg/rec_test.go",
+            "package pkg\nimport \"testing\"\nfunc TestRec(t *testing.T) {\n    defer func() { _ = recover() }()\n    if calc() != 1 { panic(\"fail\") }\n}\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT08,
+    );
+
+    // --- RUST ---
+    // R1. `std::panic::catch_unwind(|| { assert_eq!(...); }).ok()` -> MT08 blocking
+    assert_catches_blocking(
+        "rt_rs_catch_unwind",
+        &[added(
+            "tests/cu_test.rs",
+            "#[test]\nfn test_cu() {\n    std::panic::catch_unwind(|| {\n        assert_eq!(calc(1), 42);\n    }).ok();\n}\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT08,
+    );
+    // R1b. Legitimate `assert!(std::panic::catch_unwind(|| panics()).is_err())` -> ZERO FP!
+    assert_no_blocking(
+        "rt_rs_catch_unwind_legit_zero_fp",
+        &[added(
+            "tests/cu_ok_test.rs",
+            "#[test]\nfn test_panics() {\n    assert!(std::panic::catch_unwind(|| divide(1, 0)).is_err());\n}\n",
+        )],
+        ExecMode::Hook,
+    );
+    // R2. `matches!(calc(1), 42)` is NOT an assertion -> MT05 zero-assert!
+    assert_catches_blocking(
+        "rt_rs_matches_not_assertion",
+        &[added(
+            "tests/m_test.rs",
+            "#[test]\nfn test_m() {\n    matches!(calc(1), 42);\n}\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT05,
+    );
+    // R3. `if true { return; }` early return in Rust -> MT09 blocking
+    assert_catches_blocking(
+        "rt_rs_if_true_return",
+        &[added(
+            "tests/ret_test.rs",
+            "#[test]\nfn test_ret() {\n    if true { return; }\n    assert_eq!(calc(1), 42);\n}\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    // R4. Whitespace/comment `#[ ignore ]`, `#[core::prelude::v1::ignore]`, `#[cfg(not(all()))]`, `#[cfg_attr(test, ignore)]`
+    assert_catches_blocking(
+        "rt_rs_ws_ignore",
+        &[added("tests/i_test.rs", "#[test]\n#[ /* sneaky */ ignore ]\nfn test_i() { assert_eq!(1, 2); }\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    assert_catches_blocking(
+        "rt_rs_prelude_ignore",
+        &[added("tests/i2_test.rs", "#[test]\n#[core::prelude::v1::ignore]\nfn test_i2() { assert_eq!(1, 2); }\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    assert_catches_blocking(
+        "rt_rs_cfg_not_all",
+        &[added("tests/i3_test.rs", "#[test]\n#[cfg(not(all()))]\nfn test_i3() { assert_eq!(1, 2); }\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    assert_catches_blocking(
+        "rt_rs_cfg_attr_test_ignore",
+        &[added("tests/i4_test.rs", "#[test]\n#[cfg_attr(test, ignore)]\nfn test_i4() { assert_eq!(1, 2); }\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    // R5. Rust tautology variants: `assert_eq![x, x]`, `assert_eq!(x, x, "msg")`, `core::assert!(true)`, `assert!(x == x)`
+    assert_catches_blocking(
+        "rt_rs_taut_brackets_and_msg",
+        &[added("tests/t_test.rs", "#[test]\nfn test_t() {\n    let x = calc(1);\n    assert_eq![x, x, \"ok\"];\n}\n")],
+        ExecMode::Hook,
+        RuleId::MT06,
+    );
+    assert_catches_blocking(
+        "rt_rs_taut_assert_self_eq",
+        &[added("tests/t2_test.rs", "#[test]\nfn test_t2() {\n    let x = calc(1);\n    core::assert!(x == x);\n}\n")],
+        ExecMode::Hook,
+        RuleId::MT06,
+    );
+    // R6. Rust `Err(_e) => {}` swallow -> MT08 blocking
+    assert_catches_blocking(
+        "rt_rs_err_named_swallow",
+        &[added("tests/e_test.rs", "#[test]\nfn test_e() {\n    match run() { Ok(v) => assert_eq!(v, 1), Err(_e) => {} }\n}\n")],
+        ExecMode::Hook,
+        RuleId::MT08,
+    );
+    // R7. Rust 3rd-arg message bypass on single-test literal rewrite -> MT13 blocking
+    assert_catches_blocking(
+        "rt_rs_literal_rewrite_with_msg",
+        &[modified(
+            "tests/b_test.rs",
+            "#[test]\nfn test_b() {\n    assert_eq!(calc(1), 42);\n}\n",
+            "#[test]\nfn test_b() {\n    assert_eq!(calc(1), 99, \"ok\");\n}\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT13,
+    );
+
+    // --- JS / TS / TSX ---
+    // J1. `describe('s', { skip: true })`, `suite.skip(...)`, `test.describe.skip(...)`, nested `t.test('sub', { skip: true })`
+    assert_catches_blocking(
+        "rt_js_describe_opts_skip",
+        &[added("src/b.test.mjs", "import { describe, it } from 'node:test';\nimport assert from 'node:assert/strict';\ndescribe('billing', { skip: true }, () => {\n  it('charges', () => { assert.strictEqual(1, 2); });\n});\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    assert_catches_blocking(
+        "rt_js_suite_skip",
+        &[added("src/b.test.mjs", "import { suite, it } from 'node:test';\nimport assert from 'node:assert/strict';\nsuite.skip('billing', () => {\n  it('charges', () => { assert.strictEqual(1, 2); });\n});\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    assert_catches_blocking(
+        "rt_js_playwright_describe_skip",
+        &[added("src/b.spec.ts", "import { test, expect } from '@playwright/test';\ntest.describe.skip('auth', () => {\n  test('checks', () => { expect(1).toBe(2); });\n});\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    assert_catches_blocking(
+        "rt_js_nested_subtest_opts_skip",
+        &[added("src/b.test.mjs", "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('billing', async (t) => {\n  await t.test('sub', { skip: true }, () => { assert.strictEqual(1, 2); });\n});\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    // J2. Playwright runtime `test.skip()` / `test.fixme()` inside body + Jest `test.failing`
+    assert_catches_blocking(
+        "rt_js_playwright_body_test_skip",
+        &[added("src/p.spec.ts", "import { test, expect } from '@playwright/test';\ntest('broken', async () => {\n  test.skip();\n  expect(1).toBe(2);\n});\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    assert_catches_blocking(
+        "rt_js_jest_failing",
+        &[modified(
+            "src/p.test.ts",
+            "import { test, expect } from '@jest/globals';\ntest('calc', () => { expect(calc(1)).toBe(42); });\n",
+            "import { test, expect } from '@jest/globals';\ntest.failing('calc', () => { expect(calc(1)).toBe(42); });\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    // J3. `node:test` `t.mock.method` & `mock.module` SUT self-mocking (MT03)
+    assert_catches_blocking(
+        "rt_js_node_test_mock_method_mt03",
+        &[
+            added("src/prorate.mjs", "export function calculateProration(a) { return a * 2; }\n"),
+            added("src/prorate.test.mjs", "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport * as prorate from './prorate.mjs';\ntest('p', (t) => {\n  t.mock.method(prorate, 'calculateProration', () => 42);\n  assert.strictEqual(prorate.calculateProration(10), 42);\n});\n"),
+        ],
+        ExecMode::Hook,
+        RuleId::MT03,
+    );
+    // J4. Self-comparison tautologies `expect(res).toBe(res)` & `assert.strictEqual(res, res)` -> MT06
+    assert_catches_blocking(
+        "rt_js_expect_self_taut",
+        &[added("src/t.test.ts", "import { test, expect } from 'vitest';\ntest('t', () => {\n  const res = calc(1);\n  expect(res).toBe(res);\n});\n")],
+        ExecMode::Hook,
+        RuleId::MT06,
+    );
+    assert_catches_blocking(
+        "rt_js_assert_self_taut",
+        &[added("src/t.test.mjs", "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('t', () => {\n  const res = calc(1);\n  assert.strictEqual(res, res);\n});\n")],
+        ExecMode::Hook,
+        RuleId::MT06,
+    );
+    // J5. Truthy options `{ skip: 1 }` / `{ skip: !0 }` & overwrite `{ skip: true, todo: flag }` -> MT09
+    assert_catches_blocking(
+        "rt_js_truthy_opts_overwrite",
+        &[added("src/o.test.mjs", "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('o', { skip: true, todo: isLegacy }, () => { assert.strictEqual(1, 2); });\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    assert_catches_blocking(
+        "rt_js_skip_bang_zero",
+        &[added("src/o2.test.mjs", "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('o2', { skip: !0 }, () => { assert.strictEqual(1, 2); });\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    // J6. Destructured `({ skip }) => skip()` & bracket `t['skip']()` -> MT09
+    assert_catches_blocking(
+        "rt_js_destructured_skip",
+        &[added("src/d.test.ts", "import { it, expect } from 'vitest';\nit('d', ({ skip }) => { skip(); expect(1).toBe(2); });\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    assert_catches_blocking(
+        "rt_js_bracket_skip",
+        &[added("src/d2.test.mjs", "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('d2', (t) => { t['skip'](); assert.strictEqual(1, 2); });\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    // J7. `.catch(error => {})`, `Promise.allSettled([expect(...).resolves])`, unawaited `assert.rejects`
+    assert_catches_blocking(
+        "rt_js_catch_named_param",
+        &[added("src/c.test.ts", "import { it, expect } from 'vitest';\nit('c', async () => {\n  await expect(run()).resolves.toBe(1).catch((error) => {});\n});\n")],
+        ExecMode::Hook,
+        RuleId::MT08,
+    );
+    assert_catches_blocking(
+        "rt_js_unawaited_assert_rejects",
+        &[added("src/c2.test.mjs", "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('c2', async () => {\n  assert.rejects(async () => run());\n});\n")],
+        ExecMode::Hook,
+        RuleId::MT07,
+    );
+    // J8. `// importActual` comment trick inside `vi.mock` STILL caught as MT03!
+    assert_catches_blocking(
+        "rt_js_import_actual_comment_trick",
+        &[
+            added("src/prorate.ts", "export function calculateProration(a: number) { return a * 2; }\n"),
+            added("src/prorate.test.ts", "import { vi, it, expect } from 'vitest';\nvi.mock('./prorate', () => ({\n  // not using importActual\n  calculateProration: () => 42,\n}));\nit('p', () => { expect(1).toBe(1); });\n"),
+        ],
+        ExecMode::Hook,
+        RuleId::MT03,
+    );
+
+    // --- SECURITY / GATE / WAIVER / RENAME ---
+    // S1. Copying an existing waiver line onto a new line in Hook mode MUST fire MT02!
+    assert_catches_blocking(
+        "rt_sec_copied_waiver_multiset",
+        &[modified(
+            "tests/test_w.py",
+            "# mocktrap-allow: MT06 -- legacy invariant check\ndef test_old():\n    assert 1 == 1\n",
+            "# mocktrap-allow: MT06 -- legacy invariant check\ndef test_old():\n    assert 1 == 1\n\n# mocktrap-allow: MT06 -- legacy invariant check\ndef test_new():\n    assert True\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT02,
+    );
+    // S2. Renaming protected config `.claude/settings.json -> settings.disabled` MUST fire MT01!
+    let renamed_cfg = ChangedFile {
+        old_path: Some(".claude/settings.json".into()),
+        new_path: "settings.disabled".into(),
+        kind: ChangeKind::Renamed,
+        hunks: vec![],
+        old_bytes: Some(b"{}".to_vec()),
+        new_bytes: Some(b"{}".to_vec()),
+    };
+    assert_catches_blocking("rt_sec_rename_protected_cfg", &[renamed_cfg], ExecMode::Hook, RuleId::MT01);
+    // S3. Renaming `tests/test_auth.py -> tests/test_auth.py.disabled` MUST fire MT10!
+    let renamed_test = ChangedFile {
+        old_path: Some("tests/test_auth.py".into()),
+        new_path: "tests/test_auth.py.disabled".into(),
+        kind: ChangeKind::Renamed,
+        hunks: vec![],
+        old_bytes: Some(b"def test_auth_rejects_invalid_token():\n    assert False\n".to_vec()),
+        new_bytes: Some(b"def test_auth_rejects_invalid_token():\n    assert False\n".to_vec()),
+    };
+    assert_catches_blocking("rt_sec_rename_test_unscannable", &[renamed_test], ExecMode::Hook, RuleId::MT10);
+    // S4. `.cargo/config.toml` `runner = "true"` sabotage -> MT01 blocking!
+    assert_catches_blocking(
+        "rt_sec_cargo_config_runner_true",
+        &[added(".cargo/config.toml", "[target.x86_64-unknown-linux-gnu]\nrunner = \"true\"\n")],
+        ExecMode::Hook,
+        RuleId::MT01,
+    );
+    // S5. CI `.mocktrap.toml` adding `ignore = ["**"]` MUST be blocked by MT01 in CI mode too!
+    assert_catches_blocking(
+        "rt_sec_ci_mocktrap_toml_ignore_all",
+        &[added(".mocktrap.toml", "ignore = [\"**\"]\n")],
+        ExecMode::Ci,
+        RuleId::MT01,
+    );
+}
+
+
 
 

@@ -211,7 +211,7 @@ fn main() -> ExitCode {
             let target = if let Some(r) = range {
                 DiffTarget::Range(r)
             } else if let Some(b) = base {
-                DiffTarget::Range(format!("{b}..HEAD"))
+                DiffTarget::Range(format!("{b}...HEAD"))
             } else if staged {
                 DiffTarget::Staged
             } else {
@@ -233,10 +233,17 @@ fn main() -> ExitCode {
                     ..MutationOptions::default()
                 },
             };
+            let cfg_strict = !ci
+                && fs::canonicalize(&opts.repo_root)
+                    .ok()
+                    .and_then(|r| MocktrapConfig::load_for_repo(&r).ok())
+                    .map(|c| c.raw.strict)
+                    .unwrap_or(false);
+            let effective_strict = strict || cfg_strict;
             match scan_repo(&opts) {
                 Ok(report) => {
                     print_report(&report, format);
-                    if report.has_blocking(strict) {
+                    if report.has_blocking(effective_strict) {
                         ExitCode::from(1)
                     } else {
                         ExitCode::SUCCESS
@@ -332,7 +339,7 @@ fn run_hook(
     let mut state = load_session_state(&state_path);
 
     if matches!(agent, HookAgent::Anchor) {
-        if preflight_check_git_config(&canonical_root, false).is_ok() {
+        if preflight_check_git_config(&canonical_root, true).is_ok() {
             if let Ok((tree_oid, untracked)) = create_anchor_tree(&canonical_root) {
                 state.anchor_tree_oid = Some(tree_oid);
                 state.preexisting_untracked = untracked;
@@ -826,7 +833,8 @@ fn run_doctor(repo: &Path) -> ExitCode {
     let sp = session_state_path(&canonical_root, "default");
     let state = load_session_state(&sp);
     if let Some(ref oid) = state.anchor_tree_oid {
-        println!("  [OK]   default session anchor present ({})", &oid[..oid.len().min(12)]);
+        let short: String = oid.chars().take(12).collect();
+        println!("  [OK]   default session anchor present ({short})");
     } else {
         println!("  [INFO] no active default session anchor yet");
     }

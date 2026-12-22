@@ -68,15 +68,32 @@ impl Language {
     }
 
     /// Whether the language's default test runner actually collects tests from this path.
-    /// Python (`pytest`/`unittest`) requires `test_*.py` or `*_test.py`, and Go requires `*_test.go`,
-    /// so moving a test file to `tests/auth_helpers.py` silently drops it from test collection.
+    /// Python (`pytest`/`unittest`) requires `test_*.py` or `*_test.py`, Go requires `*_test.go`,
+    /// JS/TS requires `.test.`/`.spec.` or `/__tests__/`, and Rust integration tests live directly in `tests/*.rs`.
     pub fn is_collected_test_file(path: &str) -> bool {
         let norm = path.replace('\\', "/").to_ascii_lowercase();
         let file = norm.rsplit('/').next().unwrap_or(&norm);
         match Self::from_path(path) {
             Some(Self::Python) => file.starts_with("test_") || file.ends_with("_test.py"),
             Some(Self::Go) => file.ends_with("_test.go"),
-            Some(_) => Self::is_test_path(path),
+            Some(Self::JavaScript | Self::TypeScript | Self::Tsx) => {
+                norm.contains("/__tests__/")
+                    || norm.starts_with("__tests__/")
+                    || file.contains(".test.")
+                    || file.contains(".spec.")
+            }
+            Some(Self::Rust) => {
+                if file.ends_with("_test.rs") {
+                    return true;
+                }
+                if let Some(rest) = norm.strip_prefix("tests/") {
+                    return !rest.contains('/');
+                }
+                if let Some((_, rest)) = norm.rsplit_once("/tests/") {
+                    return !rest.contains('/');
+                }
+                false
+            }
             None => false,
         }
     }

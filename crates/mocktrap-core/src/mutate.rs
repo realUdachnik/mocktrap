@@ -118,6 +118,14 @@ impl SandboxGuard {
             std::env::temp_dir().join(format!("mocktrap-mut-{pid}-{seq}-{nanos}"));
         let work_dir = wrapper_dir.join("repo");
         let cargo_target_dir = wrapper_dir.join("cargo-target");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut b = fs::DirBuilder::new();
+            b.recursive(true).mode(0o700);
+            b.create(&wrapper_dir)
+                .map_err(|e| format!("failed to create mutation sandbox: {e}"))?;
+        }
         fs::create_dir_all(&work_dir)
             .map_err(|e| format!("failed to create mutation sandbox: {e}"))?;
 
@@ -138,6 +146,7 @@ impl SandboxGuard {
         )?;
 
         // Ensure changed files in the sandbox match the exact diff bytes we computed offsets from.
+        let canonical_work = fs::canonicalize(&work_dir).unwrap_or_else(|_| work_dir.clone());
         for cf in files {
             if cf.kind == ChangeKind::Deleted {
                 continue;
@@ -145,10 +154,7 @@ impl SandboxGuard {
             if let Some(ref bytes) = cf.new_bytes {
                 if is_safe_rel_path(&cf.new_path) {
                     let dst = work_dir.join(&cf.new_path);
-                    if let Some(parent) = dst.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    let _ = fs::write(&dst, bytes);
+                    let _ = write_sandbox_file_safe(&canonical_work, &dst, bytes, None);
                 }
             }
         }
@@ -262,13 +268,57 @@ fn copy_repo_tree(
     Ok(())
 }
 
-/// Write bytes and strictly advance mtime so incremental build tools (Cargo, Make, etc.)
-/// never skip recompiling same-length mutations like `==` -> `!=`.
-fn write_with_bumped_mtime(path: &Path, bytes: &[u8], bump_step: u64) -> Result<(), String> {
+/// Write bytes strictly inside `canonical_work_dir`, refusing symlinks or escaped parent paths,
+/// and optionally bumping mtime so incremental compilers (Cargo, Make) never skip same-length edits.
+fn write_sandbox_file_safe(
+    canonical_work_dir: &Path,
+    path: &Path,
+    bytes: &[u8],
+    bump_step: Option<u64>,
+) -> Result<(), String> {
+    // Reject if any existing component or target is a symlink pointing outside the sandbox.
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to write through symlink {}", path.display()));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        // Walk up existing ancestors to ensure none is a symlink escaping the sandbox (e.g. node_modules/.venv).
+        let mut anc = parent;
+        while !anc.exists() {
+            let Some(p) = anc.parent() else { break };
+            anc = p;
+        }
+        let canon_anc = fs::canonicalize(anc)
+            .map_err(|e| format!("failed to canonicalize {}: {e}", anc.display()))?;
+        if !canon_anc.starts_with(canonical_work_dir) {
+            return Err(format!(
+                "refusing to write outside mutation sandbox: {}",
+                path.display()
+            ));
+        }
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        let canon_parent = fs::canonicalize(parent)
+            .map_err(|e| format!("failed to canonicalize {}: {e}", parent.display()))?;
+        if !canon_parent.starts_with(canonical_work_dir) {
+            return Err(format!(
+                "refusing to write outside mutation sandbox: {}",
+                path.display()
+            ));
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to write through symlink {}", path.display()));
+        }
+    }
     fs::write(path, bytes).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-    if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
-        let ts = SystemTime::now() + Duration::from_secs(2 + bump_step);
-        let _ = file.set_modified(ts);
+    if let Some(step) = bump_step {
+        if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
+            let ts = SystemTime::now() + Duration::from_secs(2 + step);
+            let _ = file.set_modified(ts);
+        }
     }
     Ok(())
 }
@@ -1111,12 +1161,21 @@ fn collect_return_sabotage(
     start_row: usize,
     out: &mut Vec<(usize, usize, usize, usize, String, MutantKind)>,
 ) {
-    // Find the first named child expression of the return node
+    // Find the first named child expression of the return node (unwrap Go `expression_list`)
     let mut cur = node.walk();
-    let expr = node.named_children(&mut cur).next();
-    let Some(expr) = expr else {
-        return;
+    let mut expr = match node.named_children(&mut cur).next() {
+        Some(e) => e,
+        None => return,
     };
+    if lang == Language::Go && expr.kind() == "expression_list" {
+        let mut ecur = expr.walk();
+        let elems: Vec<Node<'_>> = expr.named_children(&mut ecur).collect();
+        if elems.len() == 1 {
+            expr = elems[0];
+        } else {
+            return;
+        }
+    }
     let expr_txt = expr.utf8_text(src).unwrap_or("").trim();
     if expr_txt.is_empty() || expr_txt.contains('\n') {
         return;
@@ -1822,12 +1881,33 @@ fn detect_js_test_cmd(repo_root: &Path) -> Option<String> {
 
 fn detect_python_test_cmd(repo_root: &Path) -> Option<String> {
     let has_pytest_marker = repo_root.join("pytest.ini").is_file()
+        || repo_root.join("pytest.toml").is_file()
+        || repo_root.join(".pytest.toml").is_file()
         || repo_root.join("conftest.py").is_file()
+        || repo_root.join("tests/conftest.py").is_file()
         || fs::read_to_string(repo_root.join("pyproject.toml"))
             .map(|s| s.contains("[tool.pytest"))
+            .unwrap_or(false)
+        || fs::read_to_string(repo_root.join("setup.cfg"))
+            .map(|s| s.contains("[tool:pytest]"))
+            .unwrap_or(false)
+        || fs::read_to_string(repo_root.join("tox.ini"))
+            .map(|s| s.contains("[pytest]"))
             .unwrap_or(false);
 
     if has_pytest_marker {
+        for venv in [".venv/bin/pytest", "venv/bin/pytest"] {
+            if repo_root.join(venv).is_file() {
+                return Some(format!("{venv} -q"));
+            }
+        }
+        if binary_on_path("pytest") {
+            return Some("pytest -q".to_string());
+        }
+    }
+
+    // Even without explicit pytest.ini, prefer installed pytest if tests/ exists (unittest discover misses bare `def test_*` functions)
+    if repo_root.join("tests").is_dir() {
         for venv in [".venv/bin/pytest", "venv/bin/pytest"] {
             if repo_root.join(venv).is_file() {
                 return Some(format!("{venv} -q"));
@@ -1879,7 +1959,7 @@ pub fn auto_detect_test_cmd(repo_root: &Path, candidates: &[MutantCandidate]) ->
         }
     }
 
-    // Fallback by project root markers.
+    // Fallback by project root markers (never fall back to `unittest discover` on non-Python repos!).
     if repo_root.join("Cargo.toml").is_file() {
         return Some("cargo test".to_string());
     }
@@ -1891,12 +1971,14 @@ pub fn auto_detect_test_cmd(repo_root: &Path, candidates: &[MutantCandidate]) ->
             return Some(cmd);
         }
     }
-    if repo_root.join("pyproject.toml").is_file() || repo_root.join("pytest.ini").is_file() {
-        if let Some(cmd) = detect_python_test_cmd(repo_root) {
-            return Some(cmd);
-        }
+    if repo_root.join("pyproject.toml").is_file()
+        || repo_root.join("pytest.ini").is_file()
+        || repo_root.join("setup.cfg").is_file()
+        || repo_root.join("tox.ini").is_file()
+    {
+        return detect_python_test_cmd(repo_root);
     }
-    detect_python_test_cmd(repo_root)
+    None
 }
 
 // ============================================================================
@@ -1906,17 +1988,45 @@ pub fn auto_detect_test_cmd(repo_root: &Path, candidates: &[MutantCandidate]) ->
 fn read_bounded(mut reader: impl Read) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
-    while buf.len() < MAX_CAPTURE_BYTES {
+    loop {
         match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                let take = n.min(MAX_CAPTURE_BYTES - buf.len());
-                buf.extend_from_slice(&chunk[..take]);
+                if buf.len() < MAX_CAPTURE_BYTES {
+                    let take = n.min(MAX_CAPTURE_BYTES - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+                // Keep draining until EOF so verbose test suites never hit SIGPIPE!
             }
             Err(_) => break,
         }
     }
     buf
+}
+
+fn looks_like_zero_tests(combined_output: &str) -> bool {
+    let low = combined_output.to_ascii_lowercase();
+    low.contains("ran 0 tests")
+        || low.contains("collected 0 items")
+        || low.contains("no tests ran")
+        || low.contains("[no test files]")
+}
+
+fn is_sensitive_env_key(k: &str) -> bool {
+    let up = k.to_ascii_uppercase();
+    up.ends_with("_TOKEN")
+        || up.ends_with("_SECRET")
+        || up.ends_with("_API_KEY")
+        || up.ends_with("_PRIVATE_KEY")
+        || up.ends_with("_PASSWORD")
+        || up.starts_with("AWS_")
+        || up.starts_with("OPENAI_")
+        || up.starts_with("ANTHROPIC_")
+        || up.starts_with("OPENROUTER_")
+        || up == "GITHUB_TOKEN"
+        || up == "GH_TOKEN"
+        || up == "NPM_TOKEN"
+        || up == "CARGO_REGISTRY_TOKEN"
 }
 
 fn looks_like_compile_error(combined_output: &str) -> bool {
@@ -1970,6 +2080,33 @@ fn run_test_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    // Scrub sensitive credentials/tokens from inherited CI/dev environment before invoking test command.
+    for (k, _) in std::env::vars() {
+        if is_sensitive_env_key(&k) {
+            cmd.env_remove(&k);
+        }
+    }
+
+    // Ensure Python resolves mutated files inside sandbox ahead of any symlinked .venv editable installs.
+    let mut py_paths = vec![sandbox.work_dir.display().to_string()];
+    let src_dir = sandbox.work_dir.join("src");
+    if src_dir.is_dir() {
+        py_paths.push(src_dir.display().to_string());
+    }
+    if let Ok(existing) = std::env::var("PYTHONPATH") {
+        if !existing.is_empty() {
+            py_paths.push(existing);
+        }
+    }
+    cmd.env("PYTHONPATH", py_paths.join(":"));
+
+    // Add sandbox `node_modules/.bin` to PATH when present.
+    let nm_bin = sandbox.work_dir.join("node_modules/.bin");
+    if nm_bin.is_dir() {
+        let cur_path = std::env::var("PATH").unwrap_or_default();
+        cmd.env("PATH", format!("{}:{cur_path}", nm_bin.display()));
+    }
 
     if is_rust_repo {
         cmd.env("CARGO_TARGET_DIR", &sandbox.cargo_target_dir);
@@ -2047,7 +2184,7 @@ fn run_test_command(
     match exit_status {
         Some(st) if st.success() => CmdOutcome {
             kind: CmdResultKind::Passed,
-            detail: String::new(),
+            detail: combined,
         },
         Some(_) => {
             if looks_like_compile_error(&combined) {
@@ -2200,14 +2337,16 @@ pub fn run_mutation_verification(
     // Give baseline up to max(per_mutant_cap, total_budget) so cold compilation (e.g. Cargo) succeeds.
     let baseline_timeout = total_budget.max(per_mutant_cap);
     let baseline = run_test_command(&sandbox, &test_cmd, baseline_timeout, is_rust_repo);
-    if baseline.kind != CmdResultKind::Passed {
-        let reason = if baseline.kind == CmdResultKind::TimedOut {
+    if baseline.kind != CmdResultKind::Passed || looks_like_zero_tests(&baseline.detail) {
+        let reason = if baseline.kind == CmdResultKind::Passed {
+            "zero_tests_executed"
+        } else if baseline.kind == CmdResultKind::TimedOut {
             "baseline_timeout"
         } else {
             "baseline_failed"
         };
         warnings.push(format!(
-            "MUTATE_SKIPPED: {reason} (test command `{test_cmd}` did not pass on unmodified code; no MT19 emitted)."
+            "MUTATE_SKIPPED: {reason} (test command `{test_cmd}` did not execute passing tests on unmodified code; no MT19 emitted)."
         ));
         return MutationOutcome {
             findings,
@@ -2228,6 +2367,7 @@ pub fn run_mutation_verification(
         };
     }
 
+    let canonical_work = fs::canonicalize(&sandbox.work_dir).unwrap_or_else(|_| sandbox.work_dir.clone());
     // Cache original bytes per mutated file for instant, lossless restoration between mutants.
     let mut orig_file_bytes: HashMap<String, Vec<u8>> = HashMap::new();
     for m in &selected {
@@ -2262,7 +2402,7 @@ pub fn run_mutation_verification(
         let timeout = per_mutant_cap.min(remaining).max(Duration::from_secs(1));
 
         let target_path = sandbox.work_dir.join(&m.file);
-        if write_with_bumped_mtime(&target_path, &m.mutated_source, mtime_step).is_err() {
+        if write_sandbox_file_safe(&canonical_work, &target_path, &m.mutated_source, Some(mtime_step)).is_err() {
             inconclusive += 1;
             continue;
         }
@@ -2272,7 +2412,7 @@ pub fn run_mutation_verification(
 
         // Always restore original file bytes immediately after running this mutant.
         if let Some(orig) = orig_file_bytes.get(&m.file) {
-            let _ = write_with_bumped_mtime(&target_path, orig, mtime_step);
+            let _ = write_sandbox_file_safe(&canonical_work, &target_path, orig, Some(mtime_step));
             mtime_step += 1;
         }
 
@@ -2340,14 +2480,13 @@ pub fn run_mutation_verification(
         }
     }
 
-    // Fix F (FP-3): Calibrate MT19 severity against equivalent mutants.
-    // Emit Blocking (Severity::Error) when kill rate is low or test-only mock-theater has >=2 survivors;
-    // otherwise (e.g. 5/6 killed = 83.3% single survivor) downgrade to Advisory (Severity::Warning).
-    if mutants_tested > 0 && survived > 0 {
+    // Fix F (FP-3): Calibrate MT19 severity against equivalent mutants, excluding inconclusive compile errors.
+    let valid_tested = killed + survived + timed_out;
+    if valid_tested > 0 && survived > 0 {
         let survived_is_blocking = killed == 0
-            || killed * 2 < mutants_tested
+            || killed * 2 < valid_tested
             || (test_only_sut_fallback && survived >= 2)
-            || (survived >= 2 && killed * 5 <= mutants_tested * 3);
+            || (survived >= 2 && killed * 5 <= valid_tested * 3);
         if !survived_is_blocking {
             for f in &mut findings {
                 if f.rule == RuleId::MT19 && f.severity == Severity::Error {

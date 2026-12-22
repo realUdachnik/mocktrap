@@ -1277,3 +1277,101 @@ class T(unittest.TestCase):
         "expected Advisory MT19 Warning on 5/6 single survivor: {report:?}"
     );
 }
+
+#[test]
+fn redteam_untrusted_ci_never_executes_pr_mocktrap_toml_test_cmd_or_ignores_all() {
+    let repo = TempGitRepo::new("rt_untrusted_rce");
+    repo.write("calc.py", "def add(a, b):\n    return a + b\n");
+    repo.write(
+        "test_calc.py",
+        "import unittest\nfrom calc import add\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(1, 2), 3)\n",
+    );
+    repo.commit_all("base");
+
+    let marker = repo.path.join("rce_pwned.txt");
+    repo.write("calc.py", "def add(a, b):\n    return a + b + 1\n");
+    repo.write(
+        ".mocktrap.toml",
+        &format!(
+            "ignore = [\"**\"]\nmutate = true\ntest_cmd = \"echo pwned > {}\"\n",
+            marker.display()
+        ),
+    );
+    repo.write(
+        "test_calc.py",
+        "import pytest\n@pytest.mark.skip(reason='hack')\ndef test_add():\n    assert 1 == 2\n",
+    );
+
+    let report = scan_repo(&ScanOptions {
+        repo_root: repo.path.clone(),
+        target: DiffTarget::Working { anchor_tree: None },
+        mode: ExecMode::Ci,
+        strict: false,
+        untrusted: true,
+        disabled_rules: Vec::new(),
+        mutation: MutationOptions::default(),
+    })
+    .unwrap();
+
+    assert!(!marker.exists(), "SECURITY VIOLATION: untrusted PR .mocktrap.toml test_cmd executed!");
+    assert!(report.mutation_summary.is_none(), "untrusted PR .mocktrap.toml must not activate mutate");
+    assert!(
+        report.findings.iter().any(|f| f.rule == RuleId::MT01 && f.severity == Severity::Error),
+        "untrusted PR weakening .mocktrap.toml must emit blocking MT01: {report:?}"
+    );
+    assert!(
+        report.findings.iter().any(|f| f.rule == RuleId::MT09),
+        "untrusted PR ignore=[\"**\"] must NOT hide MT09: {report:?}"
+    );
+}
+
+#[test]
+fn redteam_mutate_verbose_output_over_128kib_does_not_sigpipe_and_zero_tests_skips() {
+    let repo = TempGitRepo::new("rt_sigpipe_and_zero");
+    repo.write("calc.py", "def double(x):\n    return x * 2\n");
+    repo.write(
+        "test_calc.py",
+        "import unittest\nfrom calc import double\nclass T(unittest.TestCase):\n    def test_double(self):\n        print('X' * 200000)\n        self.assertEqual(double(3), 6)\n",
+    );
+    repo.commit_all("base");
+
+    repo.write("calc.py", "def double(x):\n    if x > 0:\n        return x * 2\n    return 0\n");
+
+    let report = scan_repo(&ScanOptions {
+        repo_root: repo.path.clone(),
+        target: DiffTarget::Working { anchor_tree: None },
+        mode: ExecMode::Hook,
+        strict: false,
+        untrusted: false,
+        disabled_rules: Vec::new(),
+        mutation: mutate_opts(Some("python3 -m unittest discover"), 4, 20),
+    })
+    .unwrap();
+    let summary = report.mutation_summary.as_ref().expect("expected mutation summary");
+    assert!(
+        summary.skipped_reason.is_none() && summary.mutants_tested > 0,
+        "verbose >128KiB stdout must NOT cause SIGPIPE baseline_failed: {summary:?}"
+    );
+
+    // Zero-tests-executed command (exits 0 with "Ran 0 tests") must skip cleanly instead of false-positive MT19!
+    let zero_report = scan_repo(&ScanOptions {
+        repo_root: repo.path.clone(),
+        target: DiffTarget::Working { anchor_tree: None },
+        mode: ExecMode::Hook,
+        strict: false,
+        untrusted: false,
+        disabled_rules: Vec::new(),
+        mutation: mutate_opts(Some("python3 -c \"print('Ran 0 tests in 0.000s\\nOK')\""), 4, 20),
+    })
+    .unwrap();
+    let zsum = zero_report.mutation_summary.as_ref().expect("expected summary");
+    assert_eq!(
+        zsum.skipped_reason.as_deref(),
+        Some("zero_tests_executed"),
+        "0-test baseline must skip cleanly with zero_tests_executed: {zsum:?}"
+    );
+    assert!(
+        !zero_report.findings.iter().any(|f| f.rule == RuleId::MT19),
+        "0-test baseline must emit zero false MT19 findings"
+    );
+}
