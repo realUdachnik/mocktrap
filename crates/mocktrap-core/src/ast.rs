@@ -47,6 +47,8 @@ pub struct TestUnit {
     pub is_security_named: bool,
     pub is_parametrized: bool,
     pub skip_lines: Vec<(usize, SkipKind)>,
+    pub should_panic_line: Option<usize>,
+    pub should_panic_has_expected: bool,
     pub assert_count: usize,
     pub strong_assert_count: usize,
     pub error_assert_count: usize,
@@ -689,7 +691,7 @@ pub fn extract_file_facts(lang: Language, path: &str, src: &[u8]) -> FileFacts {
                 if kind == "function_item" {
                     if let Some(name_node) = node.child_by_field_name("name") {
                         let name = node_text(name_node, src).to_string();
-                        let (start_row, is_test_attr, is_bench, skip_infos, is_should_panic) =
+                        let (start_row, is_test_attr, is_bench, skip_infos, should_panic_info) =
                             rust_preceding_attrs(node, src);
                         let end_row = node.end_position().row;
                         let is_async = node_text(node, src).trim_start().starts_with("async ");
@@ -704,7 +706,9 @@ pub fn extract_file_facts(lang: Language, path: &str, src: &[u8]) -> FileFacts {
                                 is_async,
                                 &ctx,
                             );
-                            if is_should_panic {
+                            if let Some((sp_row, has_expected)) = should_panic_info {
+                                unit.should_panic_line = Some(sp_row);
+                                unit.should_panic_has_expected = has_expected;
                                 unit.has_implicit_ok_idiom = true;
                                 unit.error_assert_count += 1;
                             }
@@ -922,8 +926,17 @@ fn summarize_helper(lang: Language, root: Node, src: &[u8]) -> HelperSummary {
                     {
                         summary.has_assert = true;
                     }
-                    if matches!(fn_txt, "it.skip" | "test.skip" | "ctx.skip")
-                        && !is_inside_conditional(node, src, lang)
+                    if matches!(
+                        fn_txt,
+                        "it.skip"
+                            | "test.skip"
+                            | "ctx.skip"
+                            | "t.skip"
+                            | "context.skip"
+                            | "ctx.todo"
+                            | "t.todo"
+                            | "context.todo"
+                    ) && !is_inside_conditional(node, src, lang)
                     {
                         summary.has_uncond_skip = true;
                     }
@@ -1535,6 +1548,7 @@ fn classify_js_test_call(
 
     let mut is_uncond_skip = ctx.skip_aliases.contains(ftxt);
     let mut is_cond_skip = false;
+    let mut is_todo_callee = false;
     let mut is_param = false;
     let mut is_regular_test = false;
 
@@ -1558,7 +1572,11 @@ fn classify_js_test_call(
         for &(seg_name, seg_arg) in &segs[1..] {
             match seg_name {
                 "skip" | "only" => is_uncond_skip = true,
-                "todo" | "fixme" | "fails" => is_cond_skip = true,
+                "todo" => {
+                    is_cond_skip = true;
+                    is_todo_callee = true;
+                }
+                "fixme" | "fails" => is_cond_skip = true,
                 "skipIf" => {
                     if seg_arg.and_then(eval_const_bool_js) == Some(true) {
                         is_uncond_skip = true;
@@ -1623,11 +1641,12 @@ fn classify_js_test_call(
                             "" | "false" | "0" | "null" | "undefined" | "\"\"" | "''" | "``"
                         );
                         if !is_falsy_lit {
-                            let sk = if key != "todo"
-                                && (val_txt == "true"
-                                    || matches!(val_kind, "string" | "template_string"))
-                            {
+                            let is_truthy_lit = val_txt == "true"
+                                || matches!(val_kind, "string" | "template_string");
+                            let sk = if key != "todo" && is_truthy_lit {
                                 SkipKind::Unconditional
+                            } else if key == "todo" && is_truthy_lit {
+                                SkipKind::XfailUnstrict
                             } else {
                                 SkipKind::Conditional
                             };
@@ -1652,6 +1671,8 @@ fn classify_js_test_call(
 
     let skip_kind = if is_uncond_skip {
         Some((node.start_position().row, SkipKind::Unconditional))
+    } else if is_todo_callee && has_fn_arg {
+        Some((node.start_position().row, SkipKind::XfailUnstrict))
     } else if is_cond_skip {
         Some((node.start_position().row, SkipKind::Conditional))
     } else {
@@ -1664,6 +1685,22 @@ fn classify_js_test_call(
 fn is_js_module_mock_call(fn_txt: &str, ctx: &FileContext) -> bool {
     matches!(fn_txt, "vi.mock" | "jest.mock" | "vi.doMock" | "jest.doMock")
         || ctx.mock_aliases.contains(fn_txt)
+}
+
+fn extract_js_param_ident(param: Node, src: &[u8]) -> Option<String> {
+    match param.kind() {
+        "identifier" => {
+            let s = node_text(param, src).trim();
+            (!s.is_empty()).then(|| s.to_string())
+        }
+        "required_parameter" | "optional_parameter" => param
+            .child_by_field_name("pattern")
+            .and_then(|p| extract_js_param_ident(p, src)),
+        "assignment_pattern" => param
+            .child_by_field_name("left")
+            .and_then(|p| extract_js_param_ident(p, src)),
+        _ => None,
+    }
 }
 
 fn extract_js_prod_name(node: Node, src: &[u8]) -> Option<String> {
@@ -1756,12 +1793,12 @@ fn classify_rust_cfg_attr(attr_txt: &str) -> Option<SkipKind> {
 fn rust_preceding_attrs(
     node: Node,
     src: &[u8],
-) -> (usize, bool, bool, Vec<(usize, SkipKind)>, bool) {
+) -> (usize, bool, bool, Vec<(usize, SkipKind)>, Option<(usize, bool)>) {
     let mut start_row = node.start_position().row;
     let mut is_test = false;
     let mut is_bench = false;
     let mut skip_infos: Vec<(usize, SkipKind)> = Vec::new();
-    let mut is_should_panic = false;
+    let mut should_panic_info: Option<(usize, bool)> = None;
     let mut prev = node.prev_sibling();
     while let Some(sib) = prev {
         if sib.kind() == "attribute_item" {
@@ -1780,7 +1817,7 @@ fn rust_preceding_attrs(
                 is_bench = true;
             }
             if txt.contains("should_panic") {
-                is_should_panic = true;
+                should_panic_info = Some((attr_row, txt.contains("expected")));
             }
             if txt.contains("cfg_attr") && txt.contains("ignore") {
                 skip_infos.push((attr_row, SkipKind::Conditional));
@@ -1796,7 +1833,7 @@ fn rust_preceding_attrs(
             break;
         }
     }
-    (start_row, is_test, is_bench, skip_infos, is_should_panic)
+    (start_row, is_test, is_bench, skip_infos, should_panic_info)
 }
 
 /// F19: Check whether a security guard's condition is short-circuited to constant false
@@ -2828,6 +2865,8 @@ fn analyze_test_body(
         is_security_named: is_security_name(&name),
         is_parametrized: false,
         skip_lines: Vec::new(),
+        should_panic_line: None,
+        should_panic_has_expected: false,
         assert_count: 0,
         strong_assert_count: 0,
         error_assert_count: 0,
@@ -2895,7 +2934,8 @@ fn analyze_test_body(
         }
     }
 
-    // Detect Mocha/Express `done` callback parameter: `it('...', (done) => { ... })`
+    // Detect Mocha/Express `done` callback parameter and `node:test` TestContext param name (e.g. `(t) =>`, `(ctx) =>`)
+    let mut js_ctx_params: HashSet<String> = HashSet::new();
     if matches!(lang, Language::TypeScript | Language::Tsx | Language::JavaScript) {
         if let Some(args) = root.child_by_field_name("arguments") {
             let mut cur = args.walk();
@@ -2906,9 +2946,20 @@ fn analyze_test_body(
                         if ptxt.contains("done") {
                             unit.has_implicit_ok_idiom = true;
                         }
+                        let mut pcur = params.walk();
+                        if let Some(first_p) = params.named_children(&mut pcur).next() {
+                            if let Some(pname) = extract_js_param_ident(first_p, src) {
+                                if pname != "done" {
+                                    js_ctx_params.insert(pname);
+                                }
+                            }
+                        }
                     } else if let Some(param) = ch.child_by_field_name("parameter") {
-                        if node_text(param, src).trim() == "done" {
+                        let pname = node_text(param, src).trim();
+                        if pname == "done" {
                             unit.has_implicit_ok_idiom = true;
+                        } else if !pname.is_empty() {
+                            js_ctx_params.insert(pname.to_string());
                         }
                     }
                 }
@@ -3364,12 +3415,43 @@ fn analyze_test_body(
                         unit.non_failing_log_or_discard_count += 1;
                     }
 
-                    // Unconditional ctx.skip() inside test body
-                    if fn_txt.ends_with(".skip")
+                    // Collect nested `t.test('sub', (st) => ...)` TestContext param names too
+                    if fn_txt.ends_with(".test") {
+                        if let Some(sub_args) = node.child_by_field_name("arguments") {
+                            let mut scur = sub_args.walk();
+                            for sch in sub_args.named_children(&mut scur) {
+                                if matches!(sch.kind(), "arrow_function" | "function_expression") {
+                                    if let Some(sp) = sch.child_by_field_name("parameters") {
+                                        let mut spc = sp.walk();
+                                        if let Some(fp) = sp.named_children(&mut spc).next() {
+                                            if let Some(pname) = extract_js_param_ident(fp, src) {
+                                                if pname != "done" {
+                                                    js_ctx_params.insert(pname);
+                                                }
+                                            }
+                                        }
+                                    } else if let Some(sp) = sch.child_by_field_name("parameter") {
+                                        let pname = node_text(sp, src).trim();
+                                        if !pname.is_empty() && pname != "done" {
+                                            js_ctx_params.insert(pname.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Runtime ctx.skip() / t.skip() / t.todo() inside test body
+                    let is_ctx_skip = fn_txt.ends_with(".skip")
                         && fn_txt != "it.skip"
                         && fn_txt != "test.skip"
-                        && fn_txt != "describe.skip"
-                    {
+                        && fn_txt != "describe.skip";
+                    let is_ctx_todo = fn_txt == "this.todo"
+                        || fn_txt
+                            .strip_suffix(".todo")
+                            .map(|recv| js_ctx_params.contains(recv.trim()))
+                            .unwrap_or(false);
+                    if is_ctx_skip || is_ctx_todo {
                         let sk = if !is_inside_conditional(node, src, lang) {
                             SkipKind::Unconditional
                         } else {

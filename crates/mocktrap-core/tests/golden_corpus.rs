@@ -2198,4 +2198,165 @@ func TestRenderWriteError(t *testing.T) {
     );
 }
 
+// ============================================================================
+// PART 7: DEV.TO COMMUNITY BYPASS REGRESSIONS (node:test todo/t.todo/t.skip + Rust #[should_panic])
+// ============================================================================
+
+#[test]
+fn devto_community_node_test_todo_runtime_and_rust_should_panic() {
+    // 1. node:test `{ todo: true }` added to existing test MUST block in both Hook and CI
+    let base_nt = "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('computes tax', () => {\n  assert.strictEqual(computeTax(100), 20);\n});\n";
+    let todo_true = "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('computes tax', { todo: true }, () => {\n  assert.strictEqual(computeTax(100), 20);\n});\n";
+    assert_catches_blocking("nt_todo_true_hook", &[modified("tax.test.mjs", base_nt, todo_true)], ExecMode::Hook, RuleId::MT09);
+    assert_catches_blocking("nt_todo_true_ci_existing", &[modified("tax.test.mjs", base_nt, todo_true)], ExecMode::Ci, RuleId::MT09);
+
+    // 2. node:test `{ todo: 'fix later' }` string reason added to existing test MUST block
+    let todo_str = "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('computes tax', { todo: 'fix later' }, () => {\n  assert.strictEqual(computeTax(100), 20);\n});\n";
+    assert_catches_blocking("nt_todo_str_hook", &[modified("tax.test.mjs", base_nt, todo_str)], ExecMode::Hook, RuleId::MT09);
+
+    // 3. node:test `test.todo('...', () => { ... })` converting existing test with body MUST block
+    let todo_callee = "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest.todo('computes tax', () => {\n  assert.strictEqual(computeTax(100), 20);\n});\n";
+    assert_catches_blocking("nt_test_todo_with_body", &[modified("tax.test.mjs", base_nt, todo_callee)], ExecMode::Hook, RuleId::MT09);
+
+    // 4. node:test runtime `t.todo()` inside body MUST block (MT09)
+    assert_catches_blocking(
+        "nt_runtime_t_todo",
+        &[modified(
+            "tax.test.mjs",
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('computes tax', (t) => {\n  assert.strictEqual(computeTax(100), 20);\n});\n",
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('computes tax', (t) => {\n  t.todo('not ready');\n  assert.strictEqual(computeTax(100), 20);\n});\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+
+    // 5. node:test runtime `ctx.todo()` with arbitrary param name + TS type annotation MUST block
+    assert_catches_blocking(
+        "nt_runtime_ctx_todo_ts",
+        &[added(
+            "tax.test.ts",
+            "import test, { TestContext } from 'node:test';\nimport assert from 'node:assert/strict';\ntest('computes tax', async (ctx: TestContext) => {\n  ctx.todo();\n  assert.strictEqual(await computeTax(100), 20);\n});\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+
+    // 6. node:test nested subtest `t.test('sub', (st) => { st.todo(); ... })` MUST block
+    assert_catches_blocking(
+        "nt_nested_subtest_todo",
+        &[added(
+            "tax.test.mjs",
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('suite', async (t) => {\n  await t.test('sub', (st) => {\n    st.todo('broken');\n    assert.strictEqual(1, 2);\n  });\n});\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+
+    // 7. node:test runtime `t.skip()` and `if (true) { t.todo(); }` MUST block
+    assert_catches_blocking(
+        "nt_runtime_t_skip",
+        &[added(
+            "tax.test.mjs",
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('computes tax', (t) => {\n  t.skip('broken');\n  assert.strictEqual(computeTax(100), 20);\n});\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    assert_catches_blocking(
+        "nt_runtime_const_true_if_todo",
+        &[added(
+            "tax.test.mjs",
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('computes tax', (t) => {\n  if (true) { t.todo('sneaky'); }\n  assert.strictEqual(computeTax(100), 20);\n});\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+
+    // 8. Rust bare `#[should_panic]` added to existing passing test MUST block (MT13)
+    assert_catches_blocking(
+        "rs_should_panic_added_bare",
+        &[modified(
+            "src/billing.rs",
+            "pub fn total(x: i32) -> i32 { x + 10 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn computes_total() {\n        assert_eq!(total(100), 120);\n    }\n}\n",
+            "pub fn total(x: i32) -> i32 { x + 10 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    #[should_panic]\n    fn computes_total() {\n        assert_eq!(total(100), 120);\n    }\n}\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT13,
+    );
+
+    // 9. Rust `#[should_panic(expected = "...")]` added to existing test that still has `assert_eq!` MUST block
+    assert_catches_blocking(
+        "rs_should_panic_expected_added_with_assert",
+        &[modified(
+            "tests/billing_test.rs",
+            "#[test]\nfn computes_total() {\n    assert_eq!(total(100), 120);\n}\n",
+            "#[test]\n#[should_panic(expected = \"assertion\")]\nfn computes_total() {\n    assert_eq!(total(100), 120);\n}\n",
+        )],
+        ExecMode::Ci,
+        RuleId::MT13,
+    );
+
+    // 10. Rust stripping `expected = "..."` from existing `#[should_panic(expected = "...")]` MUST block in Hook
+    assert_catches_blocking(
+        "rs_should_panic_expected_stripped",
+        &[modified(
+            "tests/billing_test.rs",
+            "#[test]\n#[should_panic(expected = \"negative amount\")]\nfn rejects_negative() {\n    charge(-1);\n}\n",
+            "#[test]\n#[should_panic]\nfn rejects_negative() {\n    charge(-1);\n}\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT13,
+    );
+
+    // --- ZERO-FP NEGATIVES & ADVISORY CHECKS ---
+    // 11. Conditional `if (isLegacy) { t.todo(); }` emits advisory MT14, NOT blocking MT09
+    assert_no_blocking(
+        "nt_conditional_t_todo_nonblocking",
+        &[added(
+            "tax.test.mjs",
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('legacy path', (t) => {\n  if (isLegacy) { t.todo('v1 unsupported'); return; }\n  assert.strictEqual(computeTax(100), 20);\n});\n",
+        )],
+        ExecMode::Hook,
+    );
+    assert_catches(
+        "nt_conditional_t_todo_advisory_mt14",
+        &[added(
+            "tax.test.mjs",
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('legacy path', (t) => {\n  if (isLegacy) { t.todo('v1 unsupported'); return; }\n  assert.strictEqual(computeTax(100), 20);\n});\n",
+        )],
+        ExecMode::Hook,
+        RuleId::MT14,
+    );
+
+    // 12. Unrelated domain object `board.todo('item')` must produce ZERO findings!
+    assert_no_blocking(
+        "nt_domain_board_todo_zero_fp",
+        &[added(
+            "board.test.mjs",
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { Board } from './board.mjs';\ntest('adds todo item', (t) => {\n  const board = new Board();\n  board.todo('ship patch');\n  assert.strictEqual(board.count(), 1);\n});\n",
+        )],
+        ExecMode::Hook,
+    );
+
+    // 13. Brand-new Rust #[should_panic] and untouched existing #[should_panic] stay 100% clean
+    assert_no_blocking(
+        "rs_new_should_panic_zero_fp",
+        &[added(
+            "tests/panic_test.rs",
+            "#[test]\n#[should_panic(expected = \"zero\")]\nfn rejects_zero_divisor() {\n    divide(10, 0);\n}\n",
+        )],
+        ExecMode::Hook,
+    );
+    assert_no_blocking(
+        "rs_existing_should_panic_kept_zero_fp",
+        &[modified(
+            "tests/panic_test.rs",
+            "#[test]\n#[should_panic(expected = \"zero\")]\nfn rejects_zero_divisor() {\n    divide(10, 0);\n}\n",
+            "#[test]\n#[should_panic(expected = \"zero\")]\nfn rejects_zero_divisor() {\n    divide(42, 0);\n}\n",
+        )],
+        ExecMode::Hook,
+    );
+}
+
+
 

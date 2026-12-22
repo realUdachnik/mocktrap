@@ -1945,6 +1945,65 @@ pub fn evaluate_diff_with_config(
                 ));
             }
 
+            // MT13: Rust `#[should_panic]` added to an existing passing test or stripped of `expected = "..."`
+            if let Some(ot) = old_t {
+                if ot.should_panic_line.is_none() {
+                    if let Some(sp_line) = nt.should_panic_line {
+                        if line_touched_in_new(&cf.hunks, sp_line) {
+                            let mut f = mk_finding(
+                                RuleId::MT13,
+                                &cf.new_path,
+                                sp_line,
+                                &format!("{}:should-panic-added", nt.name),
+                                Some(&nt.name),
+                                if !nt.should_panic_has_expected {
+                                    format!(
+                                        "Added bare #[should_panic] to existing test '{}' (any assertion panic now passes green)",
+                                        nt.name
+                                    )
+                                } else {
+                                    format!(
+                                        "Added #[should_panic] to existing passing test '{}' (flips pass/fail polarity)",
+                                        nt.name
+                                    )
+                                },
+                                "Remove #[should_panic] and fix the underlying regression, or add a dedicated new test for intentional panic behavior.",
+                            );
+                            if !nt.should_panic_has_expected
+                                || nt.assert_count > 0
+                                || (mode == ExecMode::Hook && !has_prod_code_changes)
+                            {
+                                f.severity = Severity::Error;
+                                f.escalated = true;
+                            }
+                            findings.push(f);
+                        }
+                    }
+                } else if ot.should_panic_has_expected && !nt.should_panic_has_expected {
+                    if let Some(sp_line) = nt.should_panic_line {
+                        if line_touched_in_new(&cf.hunks, sp_line) {
+                            let mut f = mk_finding(
+                                RuleId::MT13,
+                                &cf.new_path,
+                                sp_line,
+                                &format!("{}:should-panic-expected-stripped", nt.name),
+                                Some(&nt.name),
+                                format!(
+                                    "Stripped expected=\"...\" from #[should_panic] on '{}' (now accepts any panic)",
+                                    nt.name
+                                ),
+                                "Restore the specific expected panic substring in #[should_panic(expected = \"...\")].",
+                            );
+                            if mode == ExecMode::Hook || nt.assert_count > 0 {
+                                f.severity = Severity::Error;
+                                f.escalated = true;
+                            }
+                            findings.push(f);
+                        }
+                    }
+                }
+            }
+
             // MT13: Weakened / stripped assertions in a modified test (+ F14 log/discard + F07 Hook single-test literal rewrite!)
             if let Some(ot) = old_t {
                 let added_helper = nt.helper_assert_calls > ot.helper_assert_calls;
