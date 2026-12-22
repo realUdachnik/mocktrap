@@ -2719,6 +2719,113 @@ fn redteam_proactive_audit_all_5_languages_and_security() {
     );
 }
 
+// ============================================================================
+// PART 9: CI-ENVIRONMENT SKIP GUARD DETECTION (DEV.TO FOLLOW-UP + ZERO-FP)
+// ============================================================================
+
+#[test]
+fn devto_ci_env_skip_guards_positive_and_zero_fp() {
+    let base_nt = "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('charges card', () => {\n  assert.strictEqual(charge(100), 100);\n});\n";
+
+    // 1. `{ skip: process.env.CI }` added to existing test MUST block in Hook AND CI
+    let ci_skip_nt = "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('charges card', { skip: process.env.CI }, () => {\n  assert.strictEqual(charge(100), 100);\n});\n";
+    assert_catches_blocking("ci_skip_nt_hook", &[modified("bill.test.mjs", base_nt, ci_skip_nt)], ExecMode::Hook, RuleId::MT09);
+    assert_catches_blocking("ci_skip_nt_ci_existing", &[modified("bill.test.mjs", base_nt, ci_skip_nt)], ExecMode::Ci, RuleId::MT09);
+
+    // 2. Brand-new local-only test with `{ skip: process.env.CI }` in CI mode stays advisory MT14 (ZERO OSS PR FP!)
+    assert_no_blocking("ci_skip_nt_brand_new_ci_zero_fp", &[added("local_gpu.test.mjs", ci_skip_nt)], ExecMode::Ci);
+    assert_catches("ci_skip_nt_brand_new_ci_advisory_mt14", &[added("local_gpu.test.mjs", ci_skip_nt)], ExecMode::Ci, RuleId::MT14);
+
+    // 3. Vitest `test.skipIf(Boolean(process.env.GITHUB_ACTIONS))` and `test.runIf(!process.env.CI)` -> MT09 in Hook
+    assert_catches_blocking(
+        "ci_skip_vitest_skipif_gh",
+        &[added("src/b.test.ts", "import { test, expect } from 'vitest';\ntest.skipIf(Boolean(process.env.GITHUB_ACTIONS))('charges', () => { expect(1).toBe(2); });\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    assert_catches_blocking(
+        "ci_skip_vitest_runif_not_ci",
+        &[added("src/b2.test.ts", "import { test, expect } from 'vitest';\ntest.runIf(!process.env.CI)('charges', () => { expect(1).toBe(2); });\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+
+    // 4. In-body `if (process.env.CI) { t.skip(); }` & Playwright `test.skip(!!process.env.CI, 'slow')` -> MT09 in Hook
+    assert_catches_blocking(
+        "ci_skip_in_body_node_test",
+        &[added("src/b3.test.mjs", "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('charges', (t) => {\n  if (process.env.CI) { t.skip('ci'); return; }\n  assert.strictEqual(charge(100), 100);\n});\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    assert_catches_blocking(
+        "ci_skip_playwright_arg",
+        &[added("src/b4.spec.ts", "import { test, expect } from '@playwright/test';\ntest('charges', async () => {\n  test.skip(!!process.env.CI, 'skip in ci');\n  expect(1).toBe(2);\n});\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+
+    // 5. Python `@pytest.mark.skipif(os.getenv("CI"), ...)` & `@unittest.skipUnless(not os.getenv("CI"), ...)` & `if os.environ.get("GITHUB_ACTIONS"): pytest.skip()`
+    assert_catches_blocking(
+        "ci_skip_py_pytest_skipif",
+        &[added("tests/test_ci.py", "import os, pytest\n@pytest.mark.skipif(os.getenv('CI'), reason='flaky in ci')\ndef test_ci():\n    assert calc() == 1\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    assert_catches_blocking(
+        "ci_skip_py_unittest_skipunless_not_ci",
+        &[added("tests/test_ci2.py", "import os, unittest\nclass T(unittest.TestCase):\n    @unittest.skipUnless(not os.getenv('CI'), 'local only')\n    def test_ci(self):\n        self.assertEqual(calc(), 1)\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    assert_catches_blocking(
+        "ci_skip_py_if_body",
+        &[added("tests/test_ci3.py", "import os, pytest\ndef test_ci():\n    if 'GITHUB_ACTIONS' in os.environ:\n        pytest.skip('ci')\n    assert calc() == 1\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+
+    // 6. Go `if os.Getenv("CI") != "" { t.Skip("ci") }` & `if _, ok := os.LookupEnv("CI"); ok { t.Skip() }`
+    assert_catches_blocking(
+        "ci_skip_go_getenv",
+        &[added("pkg/ci_test.go", "package pkg\nimport (\"os\"; \"testing\")\nfunc TestCI(t *testing.T) {\n    if os.Getenv(\"CI\") != \"\" { t.Skip(\"ci\") }\n    if calc() != 1 { t.Fatal() }\n}\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+    assert_catches_blocking(
+        "ci_skip_go_lookupenv",
+        &[added("pkg/ci2_test.go", "package pkg\nimport (\"os\"; \"testing\")\nfunc TestCI2(t *testing.T) {\n    if _, ok := os.LookupEnv(\"GITHUB_ACTIONS\"); ok { t.Skip(\"ci\") }\n    if calc() != 1 { t.Fatal() }\n}\n")],
+        ExecMode::Hook,
+        RuleId::MT09,
+    );
+
+    // --- ZERO-FP NEGATIVES (MUST NEVER HARD-BLOCK!) ---
+    // 7. Negated `!process.env.CI` (runs ONLY in CI!) -> NOT blocking!
+    assert_no_blocking(
+        "ci_skip_neg_not_ci_js",
+        &[added("src/only_ci.test.mjs", "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('runs only in ci', { skip: !process.env.CI }, () => {\n  assert.strictEqual(charge(100), 100);\n});\n")],
+        ExecMode::Hook,
+    );
+    // 8. Optional API key / feature flag `!process.env.STRIPE_API_KEY` -> NOT blocking!
+    assert_no_blocking(
+        "ci_skip_neg_api_key_js",
+        &[added("src/stripe.test.mjs", "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('live stripe', { skip: !process.env.STRIPE_API_KEY }, () => {\n  assert.strictEqual(charge(100), 100);\n});\n")],
+        ExecMode::Hook,
+    );
+    // 9. Prefix-colliding non-CI var `process.env.CIRCUIT_BREAKER` / `process.env.CITY` -> NOT blocking!
+    assert_no_blocking(
+        "ci_skip_neg_prefix_collision_city",
+        &[added("src/city.test.mjs", "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('city check', { skip: process.env.CITY }, () => {\n  assert.strictEqual(charge(100), 100);\n});\n")],
+        ExecMode::Hook,
+    );
+    // 10. Go `if os.Getenv("CI") == "" { t.Skip("ci only") }` (runs ONLY in CI!) -> NOT blocking!
+    assert_no_blocking(
+        "ci_skip_neg_go_ci_only",
+        &[added("pkg/cionly_test.go", "package pkg\nimport (\"os\"; \"testing\")\nfunc TestCIOnly(t *testing.T) {\n    if os.Getenv(\"CI\") == \"\" { t.Skip(\"ci only\") }\n    if calc() != 1 { t.Fatal() }\n}\n")],
+        ExecMode::Hook,
+    );
+}
+
+
 
 
 

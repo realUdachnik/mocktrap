@@ -1413,7 +1413,153 @@ fn detect_prod_test_env_branch(
     None
 }
 
-fn is_inside_conditional(node: Node, src: &[u8], lang: Language) -> bool {
+const CI_ENV_VAR_NAMES: &[&str] = &[
+    "CI",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "CIRCLECI",
+    "TRAVIS",
+    "BUILDKITE",
+    "JENKINS_URL",
+    "TF_BUILD",
+];
+
+fn contains_ci_env_access(expr: &str) -> bool {
+    let compact: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+    for var in CI_ENV_VAR_NAMES {
+        // JS/TS: `process.env.CI`, `import.meta.env.CI`, `Bun.env.CI` (exact identifier boundary!)
+        for prefix in ["process.env.", "import.meta.env.", "Bun.env."] {
+            let needle = format!("{prefix}{var}");
+            if let Some(idx) = compact.find(&needle) {
+                let end = idx + needle.len();
+                let next_is_ident = compact
+                    .as_bytes()
+                    .get(end)
+                    .map(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+                    .unwrap_or(false);
+                if !next_is_ident {
+                    return true;
+                }
+            }
+        }
+        // Quoted env key access across JS/TS, Python, Go, Rust:
+        // process.env['CI'], Deno.env.get('CI'), os.getenv('CI'), os.environ.get('CI'),
+        // os.environ['CI'], 'CI' in os.environ, os.Getenv("CI"), os.LookupEnv("CI"), env::var("CI")
+        for q in ['"', '\'', '`'] {
+            let quoted = format!("{q}{var}{q}");
+            if compact.contains(&format!("process.env[{quoted}]"))
+                || compact.contains(&format!("import.meta.env[{quoted}]"))
+                || compact.contains(&format!("Deno.env.get({quoted})"))
+                || compact.contains(&format!("os.getenv({quoted})"))
+                || compact.contains(&format!("os.getenv({quoted},"))
+                || compact.contains(&format!("os.environ.get({quoted})"))
+                || compact.contains(&format!("os.environ.get({quoted},"))
+                || compact.contains(&format!("os.environ[{quoted}]"))
+                || compact.contains(&format!("{quoted}inos.environ"))
+                || compact.contains(&format!("os.Getenv({quoted})"))
+                || compact.contains(&format!("os.LookupEnv({quoted})"))
+                || compact.contains(&format!("env::var({quoted})"))
+                || compact.contains(&format!("env::var_os({quoted})"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Strip outer `(...)`, `Boolean(...)`, `bool(...)`, and count leading `!` / `not ` negations.
+fn unwrap_ci_condition_negations(expr: &str) -> (String, bool) {
+    let mut s = expr.trim().to_string();
+    let mut negated = false;
+    for _ in 0..8 {
+        let stripped = strip_outer_parens(&s).trim();
+        if let Some(inner) = stripped
+            .strip_prefix("Boolean(")
+            .or_else(|| stripped.strip_prefix("bool("))
+            .and_then(|r| r.strip_suffix(')'))
+        {
+            s = inner.trim().to_string();
+            continue;
+        }
+        if let Some(rest) = stripped.strip_prefix('!') {
+            negated = !negated;
+            s = rest.trim().to_string();
+            continue;
+        }
+        if let Some(rest) = stripped.strip_prefix("not ") {
+            negated = !negated;
+            s = rest.trim().to_string();
+            continue;
+        }
+        if let Some(rest) = stripped.strip_prefix("not(") {
+            negated = !negated;
+            s = format!("({rest}");
+            continue;
+        }
+        s = stripped.to_string();
+        break;
+    }
+    (s, negated)
+}
+
+fn ci_condition_polarity(expr: &str) -> Option<bool> {
+    if !contains_ci_env_access(expr) {
+        return None;
+    }
+    let (core, mut negated) = unwrap_ci_condition_negations(expr);
+    let compact: String = core.chars().filter(|c| !c.is_whitespace()).collect();
+    let clow = compact.to_ascii_lowercase();
+
+    // Check explicit negation patterns (`not in os.environ`, `== ""`, `=== "false"`, `!== "true"`, `is None`, `.is_err()`, `!ok`)
+    let is_falsy_cmp = clow.contains("notin")
+        || clow.contains("isnone")
+        || clow.contains("==\"\"")
+        || clow.contains("==''")
+        || clow.contains("===\"\"")
+        || clow.contains("===''")
+        || clow.contains("==undefined")
+        || clow.contains("===undefined")
+        || clow.contains("==null")
+        || clow.contains("===null")
+        || clow.contains("==\"false\"")
+        || clow.contains("=='false'")
+        || clow.contains("===\"false\"")
+        || clow.contains("==='false'")
+        || clow.contains("==\"0\"")
+        || clow.contains("=='0'")
+        || clow.contains("===\"0\"")
+        || clow.contains("==='0'")
+        || clow.contains("!=\"true\"")
+        || clow.contains("!='true'")
+        || clow.contains("!==\"true\"")
+        || clow.contains("!==\'true\'")
+        || clow.contains("!=\"1\"")
+        || clow.contains("!='1'")
+        || clow.contains("!==\"1\"")
+        || clow.contains("!==\'1\'")
+        || clow.contains(".is_err()")
+        || clow.contains(".is_none()")
+        || clow.ends_with(";!ok");
+    if is_falsy_cmp {
+        negated = !negated;
+    }
+    Some(!negated)
+}
+
+/// True when `expr` evaluates truthy in CI (silently disables a test in CI, e.g. `process.env.CI`,
+/// `Boolean(process.env.GITHUB_ACTIONS)`, `os.getenv("CI")`, `os.Getenv("CI") != ""`).
+/// Strictly FALSE for negated checks (`!process.env.CI`, `not os.getenv("CI")`) and non-CI env vars.
+fn is_positive_ci_env_condition(expr: &str) -> bool {
+    ci_condition_polarity(expr) == Some(true)
+}
+
+/// True when `expr` evaluates falsy in CI (used for `runIf(!process.env.CI)` / `skipUnless(not os.getenv("CI"))`).
+fn is_negated_ci_env_condition(expr: &str) -> bool {
+    ci_condition_polarity(expr) == Some(false)
+}
+
+fn enclosing_skip_guard(node: Node, src: &[u8], lang: Language) -> SkipKind {
     let mut cur = node.parent();
     while let Some(p) = cur {
         let k = p.kind();
@@ -1430,7 +1576,11 @@ fn is_inside_conditional(node: Node, src: &[u8], lang: Language) -> bool {
             break;
         }
         if matches!(k, "if_statement" | "if_expression" | "except_clause" | "catch_clause") {
-            // Check that it's NOT `if True:` / `if (true)` / `if (1)` / `if (!0)` / `if true`
+            // Check condition (plus Go `if _, ok := os.LookupEnv("CI"); ok` initializer!)
+            let init_txt = p
+                .child_by_field_name("initializer")
+                .map(|i| node_text(i, src).trim())
+                .unwrap_or("");
             if let Some(cond) = p.child_by_field_name("condition") {
                 let c = node_text(cond, src)
                     .trim()
@@ -1441,14 +1591,26 @@ fn is_inside_conditional(node: Node, src: &[u8], lang: Language) -> bool {
                     _ => eval_const_bool_js(c) == Some(true),
                 };
                 if is_const_true {
-                    return false;
+                    return SkipKind::Unconditional;
+                }
+                let full_cond = if !init_txt.is_empty() {
+                    format!("{init_txt}; {c}")
+                } else {
+                    c.to_string()
+                };
+                if is_positive_ci_env_condition(&full_cond) {
+                    return SkipKind::XfailUnstrict;
                 }
             }
-            return true;
+            return SkipKind::Conditional;
         }
         cur = p.parent();
     }
-    false
+    SkipKind::Unconditional
+}
+
+fn is_inside_conditional(node: Node, src: &[u8], lang: Language) -> bool {
+    enclosing_skip_guard(node, src, lang) != SkipKind::Unconditional
 }
 
 fn classify_python_fn(
@@ -1613,9 +1775,10 @@ fn extract_node_test_options_skip(args: Node, src: &[u8]) -> Option<(usize, Skip
                         if !is_falsy_lit {
                             let is_truthy_lit = eval_const_bool_js(val_txt) == Some(true)
                                 || matches!(val_kind, "string" | "template_string");
+                            let is_ci_skip = is_positive_ci_env_condition(val_txt);
                             let sk = if key != "todo" && is_truthy_lit {
                                 SkipKind::Unconditional
-                            } else if key == "todo" && is_truthy_lit {
+                            } else if (key == "todo" && is_truthy_lit) || is_ci_skip {
                                 SkipKind::XfailUnstrict
                             } else {
                                 SkipKind::Conditional
@@ -1691,6 +1854,8 @@ fn classify_js_test_call(
                 "skipIf" => {
                     if seg_arg.and_then(eval_const_bool_js) == Some(true) {
                         is_uncond_skip = true;
+                    } else if seg_arg.map(is_positive_ci_env_condition).unwrap_or(false) {
+                        is_xfail_callee = true;
                     } else {
                         is_cond_skip = true;
                     }
@@ -1698,6 +1863,8 @@ fn classify_js_test_call(
                 "runIf" => {
                     if seg_arg.and_then(eval_const_bool_js) == Some(false) {
                         is_uncond_skip = true;
+                    } else if seg_arg.map(is_negated_ci_env_condition).unwrap_or(false) {
+                        is_xfail_callee = true;
                     } else {
                         is_cond_skip = true;
                     }
@@ -2713,6 +2880,9 @@ fn classify_python_skip_decorator(node: Node, src: &[u8]) -> Option<SkipKind> {
                 if eval_const_bool_py(&cond) == Some(true) {
                     return Some(SkipKind::Unconditional);
                 }
+                if is_positive_ci_env_condition(&cond) {
+                    return Some(SkipKind::XfailUnstrict);
+                }
             }
         }
         return Some(SkipKind::Conditional);
@@ -2724,6 +2894,9 @@ fn classify_python_skip_decorator(node: Node, src: &[u8]) -> Option<SkipKind> {
             if let Some(cond) = extract_cond_arg(call) {
                 if eval_const_bool_py(&cond) == Some(false) {
                     return Some(SkipKind::Unconditional);
+                }
+                if is_negated_ci_env_condition(&cond) {
+                    return Some(SkipKind::XfailUnstrict);
                 }
             }
         }
@@ -3324,17 +3497,11 @@ fn analyze_test_body(
                         || fn_txt.ends_with("skipTest")
                         || ctx.skip_aliases.contains(fn_txt)
                     {
-                        let sk = if !is_inside_conditional(node, src, lang) {
-                            SkipKind::Unconditional
-                        } else {
-                            SkipKind::Conditional
-                        };
-                        unit.skip_lines.push((row, sk));
+                        unit.skip_lines.push((row, enclosing_skip_guard(node, src, lang)));
                     } else if fn_txt.ends_with("pytest.xfail") {
-                        let sk = if !is_inside_conditional(node, src, lang) {
-                            SkipKind::XfailUnstrict
-                        } else {
-                            SkipKind::Conditional
+                        let sk = match enclosing_skip_guard(node, src, lang) {
+                            SkipKind::Unconditional | SkipKind::XfailUnstrict => SkipKind::XfailUnstrict,
+                            other => other,
                         };
                         unit.skip_lines.push((row, sk));
                     } else if matches!(fn_txt, "getattr" | "eval" | "exec")
@@ -3523,12 +3690,7 @@ fn analyze_test_body(
                 } else if kind == "raise_statement" {
                     // `raise unittest.SkipTest(...)` / `raise SkipTest(...)` / `raise pytest.skip.Exception(...)`
                     if txt.contains("SkipTest") || txt.contains("skip.Exception") {
-                        let sk = if !is_inside_conditional(node, src, lang) {
-                            SkipKind::Unconditional
-                        } else {
-                            SkipKind::Conditional
-                        };
-                        unit.skip_lines.push((row, sk));
+                        unit.skip_lines.push((row, enclosing_skip_guard(node, src, lang)));
                     }
                 } else if kind == "except_clause" {
                     if is_swallowed_python_except(node, src) {
@@ -3664,26 +3826,30 @@ fn analyze_test_body(
 
                     // Runtime Playwright `test.skip()` / `test.fixme()` / `test.fail()` inside test body (depth > 0)
                     if matches!(norm_fn, "test.skip" | "test.fixme" | "test.fail") {
-                        let first_arg_is_dynamic_cond = node
+                        let first_arg_txt = node
                             .child_by_field_name("arguments")
                             .and_then(|a| {
                                 let mut ac = a.walk();
                                 a.named_children(&mut ac).next()
                             })
-                            .map(|first| {
-                                let ft = node_text(first, src).trim();
-                                let fk = first.kind();
-                                !matches!(fk, "string" | "template_string")
-                                    && eval_const_bool_js(ft) != Some(true)
-                            })
-                            .unwrap_or(false);
-                        let sk = if is_inside_conditional(node, src, lang) || first_arg_is_dynamic_cond {
-                            SkipKind::Conditional
-                        } else if norm_fn == "test.fail" {
-                            SkipKind::XfailUnstrict
-                        } else {
-                            SkipKind::Unconditional
+                            .map(|first| (node_text(first, src).trim(), first.kind()));
+                        let arg_sk = match first_arg_txt {
+                            Some((ft, fk))
+                                if !matches!(fk, "string" | "template_string")
+                                    && eval_const_bool_js(ft) != Some(true) =>
+                            {
+                                if is_positive_ci_env_condition(ft) {
+                                    SkipKind::XfailUnstrict
+                                } else {
+                                    SkipKind::Conditional
+                                }
+                            }
+                            _ if norm_fn == "test.fail" => SkipKind::XfailUnstrict,
+                            _ => SkipKind::Unconditional,
                         };
+                        let guard_sk = enclosing_skip_guard(node, src, lang);
+                        // Pick the more permissive (outermost conditional) when nested, unless CI guard
+                        let sk = arg_sk.max(guard_sk);
                         unit.skip_lines.push((row, sk));
                     } else {
                         // Runtime ctx.skip() / t.skip() / t.todo() / destructured skip() / todo() inside test body
@@ -3698,12 +3864,7 @@ fn analyze_test_body(
                                 .map(|recv| js_ctx_params.contains(recv.trim()))
                                 .unwrap_or(false);
                         if is_ctx_skip || is_ctx_todo {
-                            let sk = if !is_inside_conditional(node, src, lang) {
-                                SkipKind::Unconditional
-                            } else {
-                                SkipKind::Conditional
-                            };
-                            unit.skip_lines.push((row, sk));
+                            unit.skip_lines.push((row, enclosing_skip_guard(node, src, lang)));
                         }
                     }
 
@@ -4159,12 +4320,7 @@ fn analyze_test_body(
                         || fn_txt.ends_with(".Skipf")
                         || fn_txt.ends_with(".SkipNow")
                     {
-                        let sk = if !is_inside_conditional(node, src, lang) {
-                            SkipKind::Unconditional
-                        } else {
-                            SkipKind::Conditional
-                        };
-                        unit.skip_lines.push((row, sk));
+                        unit.skip_lines.push((row, enclosing_skip_guard(node, src, lang)));
                     }
                     if fn_txt.contains("assert.")
                         || fn_txt.contains("require.")
