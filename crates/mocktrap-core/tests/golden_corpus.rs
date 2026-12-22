@@ -2823,6 +2823,44 @@ fn devto_ci_env_skip_guards_positive_and_zero_fp() {
         &[added("pkg/cionly_test.go", "package pkg\nimport (\"os\"; \"testing\")\nfunc TestCIOnly(t *testing.T) {\n    if os.Getenv(\"CI\") == \"\" { t.Skip(\"ci only\") }\n    if calc() != 1 { t.Fatal() }\n}\n")],
         ExecMode::Hook,
     );
+
+    // 11. Real OSS regression (gin-gonic/gin@da1e108614): refactoring two Go tests to use `t.TempDir()`
+    // changes setup_fingerprint with zero expected-literal rewrites -> MUST NOT block in Hook mode!
+    let gin_tempdir_old = r#"package gin
+import ("testing"; "os"; "path/filepath")
+func TestSaveUploadedFileWithPermission(t *testing.T) {
+    var mode fs.FileMode = 0o755
+    require.NoError(t, c.SaveUploadedFile(f, "permission_test", mode))
+    info, err := os.Stat(filepath.Dir("permission_test"))
+    require.NoError(t, err)
+    assert.Equal(t, info.Mode().Perm(), mode)
+}
+func TestSaveUploadedFileWithPermissionFailed(t *testing.T) {
+    var mode fs.FileMode = 0o644
+    require.Error(t, c.SaveUploadedFile(f, "test/permission_test", mode))
+}
+"#;
+    let gin_tempdir_new = r#"package gin
+import ("testing"; "os"; "path/filepath")
+func TestSaveUploadedFileWithPermission(t *testing.T) {
+    var mode fs.FileMode = 0o755
+    dst := filepath.Join(t.TempDir(), "subdir", "permission_test")
+    require.NoError(t, c.SaveUploadedFile(f, dst, mode))
+    info, err := os.Stat(filepath.Dir(dst))
+    require.NoError(t, err)
+    assert.Equal(t, mode, info.Mode().Perm())
+}
+func TestSaveUploadedFileWithPermissionFailed(t *testing.T) {
+    var mode fs.FileMode = 0o644
+    dst := filepath.Join(t.TempDir(), "test", "permission_test")
+    require.Error(t, c.SaveUploadedFile(f, dst, mode))
+}
+"#;
+    assert_no_blocking(
+        "oss_reg_gin_da1e108614_tempdir_refactor_hook_zero_fp",
+        &[modified("context_test.go", gin_tempdir_old, gin_tempdir_new)],
+        ExecMode::Hook,
+    );
 }
 
 

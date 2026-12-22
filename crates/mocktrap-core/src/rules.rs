@@ -2233,8 +2233,9 @@ pub fn evaluate_diff_with_config(
                             &nt.assert_fingerprints,
                         );
                         if !is_matcher_upgrade {
-                            if nt.strong_assert_count <= ot.strong_assert_count
-                                || is_literal_rewrite
+                            if is_literal_rewrite
+                                || (nt.strong_assert_count <= ot.strong_assert_count
+                                    && ot.setup_fingerprint == nt.setup_fingerprint)
                             {
                                 mutated_existing_tests.push((nt.start_row, nt.name.clone()));
                             }
